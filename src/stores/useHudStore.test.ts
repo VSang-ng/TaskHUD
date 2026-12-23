@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_HOTKEYS, HUD_OPACITY, HUD_TIMINGS } from '../lib/constants';
+import { registerFlushHandler } from '../lib/flushRegistry';
 import { IpcError, ipc } from '../lib/ipc';
 import type {
   HudBootstrapDto,
@@ -805,5 +806,68 @@ describe('useHudStore', () => {
 
     expect(useHudStore.getState().settings.hudMode).toBe('expanded');
     expect(useHudStore.getState().error).toBeNull();
+  });
+
+  it('quitApp() awaits registered flush handlers before clearing selectedTaskId and invoking ipc.appQuit', async () => {
+    const events: string[] = [];
+    let resolveFlush!: () => void;
+    const flushDeferred = new Promise<void>((resolve) => {
+      resolveFlush = resolve;
+    });
+
+    const unregister = registerFlushHandler(async () => {
+      events.push(`flush-start:${useHudStore.getState().selectedTaskId}`);
+      await flushDeferred;
+      events.push('flush-end');
+    });
+
+    useHudStore.setState({ selectedTaskId: 'task-42' });
+    vi.mocked(ipc.appQuit).mockImplementation(async () => {
+      events.push(`appQuit:${useHudStore.getState().selectedTaskId}`);
+    });
+
+    try {
+      const quitPromise = useHudStore.getState().quitApp();
+
+      // Flush handler runs while TaskDetailView (selectedTaskId) is still mounted
+      expect(events).toEqual(['flush-start:task-42']);
+      expect(useHudStore.getState().selectedTaskId).toBe('task-42');
+      expect(ipc.appQuit).not.toHaveBeenCalled();
+
+      resolveFlush();
+      await quitPromise;
+
+      expect(events).toEqual([
+        'flush-start:task-42',
+        'flush-end',
+        'appQuit:null',
+      ]);
+      expect(useHudStore.getState().selectedTaskId).toBeNull();
+      expect(ipc.appQuit).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+    }
+  });
+
+  it('quitApp() proceeds to ipc.appQuit when a flush handler exceeds the 1500ms timeout', async () => {
+    vi.useFakeTimers();
+
+    const neverSettling = new Promise<void>(() => {
+      // intentionally never resolves
+    });
+    const unregister = registerFlushHandler(() => neverSettling);
+    vi.mocked(ipc.appQuit).mockResolvedValueOnce(undefined);
+
+    try {
+      const quitPromise = useHudStore.getState().quitApp();
+      expect(ipc.appQuit).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1500);
+      await quitPromise;
+
+      expect(ipc.appQuit).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+    }
   });
 });

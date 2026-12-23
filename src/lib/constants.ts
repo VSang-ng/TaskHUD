@@ -79,4 +79,5 @@ export const HUD_EVENTS = {
   GHOST_MODE_CHANGED: 'hud://ghost-mode-changed',
   HOTKEYS_UPDATED: 'hud://hotkeys-updated',
   DATA_CHANGED: 'hud://data-changed',
+  FLUSH_BEFORE_QUIT: 'hud://flush-before-quit',
 } as const;

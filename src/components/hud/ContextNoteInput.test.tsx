@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HUD_TIMINGS } from '../../lib/constants';
+import { flushAllPendingSaves } from '../../lib/flushRegistry';
 import { mockClipboard } from '../../test/setup';
 import {
   ContextNoteInput,
@@ -266,6 +267,79 @@ describe('ContextNoteInput', () => {
 
     expect(onSave).toHaveBeenCalledTimes(3);
     expect(onSave).toHaveBeenNthCalledWith(3, 'proj-1', 'Edited again');
+    expect(screen.getByText('Auto-saved')).toBeInTheDocument();
+  });
+
+  it('flushAllPendingSaves() awaits an in-flight save and flushes any trailing edit before resolving', async () => {
+    vi.useFakeTimers();
+
+    let resolveFirstSave!: (value: unknown) => void;
+    const firstSavePromise = new Promise((resolve) => {
+      resolveFirstSave = resolve;
+    });
+    let resolveTrailingSave!: (value: unknown) => void;
+    const trailingSavePromise = new Promise((resolve) => {
+      resolveTrailingSave = resolve;
+    });
+
+    const onSave = vi
+      .fn()
+      .mockReturnValueOnce(firstSavePromise)
+      .mockReturnValueOnce(trailingSavePromise);
+
+    render(
+      <ContextNoteInput projectId="proj-1" value="" onSave={onSave} />,
+    );
+
+    const textarea = screen.getByRole('textbox', {
+      name: 'Working context note',
+    });
+
+    // Trigger first save so it is in-flight
+    fireEvent.change(textarea, { target: { value: 'First in-flight note' } });
+    await act(async () => {
+      vi.advanceTimersByTime(HUD_TIMINGS.CONTEXT_DEBOUNCE_MS);
+      await Promise.resolve();
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    // Queue a trailing dirty edit while the first save is still in flight
+    fireEvent.change(textarea, { target: { value: 'Trailing note before quit' } });
+
+    let flushResolved = false;
+    const flushPromise = flushAllPendingSaves().then(() => {
+      flushResolved = true;
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(flushResolved).toBe(false);
+
+    // Resolve first in-flight save -> trailing save must now start
+    await act(async () => {
+      resolveFirstSave({ id: 'proj-1', contextNote: 'First in-flight note' });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenNthCalledWith(
+      2,
+      'proj-1',
+      'Trailing note before quit',
+    );
+    expect(flushResolved).toBe(false);
+
+    // Resolve trailing save -> flushAllPendingSaves resolves
+    await act(async () => {
+      resolveTrailingSave({
+        id: 'proj-1',
+        contextNote: 'Trailing note before quit',
+      });
+      await flushPromise;
+    });
+
+    expect(flushResolved).toBe(true);
     expect(screen.getByText('Auto-saved')).toBeInTheDocument();
   });
 });

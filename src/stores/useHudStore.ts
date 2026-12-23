@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { DEFAULT_HOTKEYS, HUD_OPACITY, HUD_TIMINGS } from '../lib/constants';
+import { flushAllPendingSavesWithTimeout } from '../lib/flushRegistry';
 import { ipc, normalizeIpcError } from '../lib/ipc';
 import type {
   AppErrorDto,
@@ -1423,6 +1424,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
   },
 
   quitApp: async () => {
+    await flushAllPendingSavesWithTimeout(1500);
     set({
       selectedTaskId: null,
       opacityOpen: false,

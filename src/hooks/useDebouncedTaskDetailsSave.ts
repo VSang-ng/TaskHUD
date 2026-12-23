@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HUD_LIMITS, HUD_TIMINGS } from '../lib/constants';
+import { registerFlushHandler } from '../lib/flushRegistry';
 import type { TaskDto, TaskUpdateDetailsInput } from '../types/hud';
 
 export type TaskDetailsSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
@@ -20,13 +21,14 @@ export interface UseDebouncedTaskDetailsSaveResult {
   onTitleChange: (nextTitle: string) => void;
   onDescriptionChange: (nextDescription: string) => void;
   onTitleBlur: () => void;
-  flush: () => void;
+  flush: () => Promise<void>;
 }
 
 interface PendingTaskDetails {
   taskId: string;
   title?: string;
   description?: string;
+  rearmedFromFailure?: boolean;
 }
 
 /**
@@ -58,6 +60,7 @@ export function useDebouncedTaskDetailsSave({
   const draftDescriptionRef = useRef<string>(initialDescription);
   const pendingRef = useRef<PendingTaskDetails | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightPromiseRef = useRef<Promise<void> | null>(null);
   const saveSeqRef = useRef<number>(0);
 
   const clearScheduledTimer = useCallback(() => {
@@ -65,74 +68,6 @@ export function useDebouncedTaskDetailsSave({
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-  }, []);
-
-  const executeSave = useCallback((payload: PendingTaskDetails) => {
-    const seq = ++saveSeqRef.current;
-    const input: TaskUpdateDetailsInput = { id: payload.taskId };
-    if (payload.title !== undefined) {
-      input.title = payload.title;
-    }
-    if (payload.description !== undefined) {
-      input.description = payload.description;
-    }
-
-    if (input.title === undefined && input.description === undefined) {
-      return;
-    }
-
-    if (isMountedRef.current && payload.taskId === activeTaskIdRef.current) {
-      setSaveStatus('saving');
-    }
-
-    Promise.resolve()
-      .then(
-        async (): Promise<TaskDto | null | void> =>
-          await onSaveRef.current(input),
-      )
-      .then((result) => {
-        if (result === null) {
-          if (
-            isMountedRef.current &&
-            seq === saveSeqRef.current &&
-            payload.taskId === activeTaskIdRef.current
-          ) {
-            setSaveStatus('error');
-          }
-          return;
-        }
-
-        if (payload.taskId === activeTaskIdRef.current) {
-          if (result && typeof result === 'object') {
-            lastSavedTitleRef.current = result.title;
-            lastSavedDescriptionRef.current = result.description;
-          } else {
-            if (payload.title !== undefined) {
-              lastSavedTitleRef.current = payload.title;
-            }
-            if (payload.description !== undefined) {
-              lastSavedDescriptionRef.current = payload.description;
-            }
-          }
-        }
-
-        if (
-          isMountedRef.current &&
-          seq === saveSeqRef.current &&
-          payload.taskId === activeTaskIdRef.current
-        ) {
-          setSaveStatus('saved');
-        }
-      })
-      .catch(() => {
-        if (
-          isMountedRef.current &&
-          seq === saveSeqRef.current &&
-          payload.taskId === activeTaskIdRef.current
-        ) {
-          setSaveStatus('error');
-        }
-      });
   }, []);
 
   const buildPendingForCurrentTask = useCallback(
@@ -162,14 +97,118 @@ export function useDebouncedTaskDetailsSave({
     [],
   );
 
-  const flush = useCallback(() => {
+  const executeSave = useCallback(
+    (payload: PendingTaskDetails): Promise<void> => {
+      const seq = ++saveSeqRef.current;
+      const input: TaskUpdateDetailsInput = { id: payload.taskId };
+      if (payload.title !== undefined) {
+        input.title = payload.title;
+      }
+      if (payload.description !== undefined) {
+        input.description = payload.description;
+      }
+
+      if (input.title === undefined && input.description === undefined) {
+        return Promise.resolve();
+      }
+
+      if (isMountedRef.current && payload.taskId === activeTaskIdRef.current) {
+        setSaveStatus('saving');
+      }
+
+      const handleFailure = () => {
+        if (
+          seq === saveSeqRef.current &&
+          payload.taskId === activeTaskIdRef.current
+        ) {
+          if (pendingRef.current === null) {
+            const retryPending = buildPendingForCurrentTask(payload.taskId);
+            if (retryPending) {
+              pendingRef.current = {
+                ...retryPending,
+                rearmedFromFailure: true,
+              };
+            }
+          }
+          if (isMountedRef.current) {
+            setSaveStatus('error');
+          }
+        }
+      };
+
+      const savePromise = Promise.resolve()
+        .then(
+          async (): Promise<TaskDto | null | void> =>
+            await onSaveRef.current(input),
+        )
+        .then((result) => {
+          if (result === null) {
+            handleFailure();
+            return;
+          }
+
+          if (payload.taskId === activeTaskIdRef.current) {
+            if (result && typeof result === 'object') {
+              lastSavedTitleRef.current = result.title;
+              lastSavedDescriptionRef.current = result.description;
+            } else {
+              if (payload.title !== undefined) {
+                lastSavedTitleRef.current = payload.title;
+              }
+              if (payload.description !== undefined) {
+                lastSavedDescriptionRef.current = payload.description;
+              }
+            }
+          }
+
+          if (
+            isMountedRef.current &&
+            seq === saveSeqRef.current &&
+            payload.taskId === activeTaskIdRef.current
+          ) {
+            setSaveStatus('saved');
+          }
+        })
+        .catch(() => {
+          handleFailure();
+        })
+        .finally(() => {
+          if (inFlightPromiseRef.current === savePromise) {
+            inFlightPromiseRef.current = null;
+          }
+        });
+
+      inFlightPromiseRef.current = savePromise;
+      return savePromise;
+    },
+    [buildPendingForCurrentTask],
+  );
+
+  const flush = useCallback(async (): Promise<void> => {
     clearScheduledTimer();
-    const pending = pendingRef.current;
-    if (!pending) {
-      return;
+
+    if (inFlightPromiseRef.current === null && pendingRef.current !== null) {
+      const pending = pendingRef.current;
+      pendingRef.current = null;
+      await executeSave(pending);
     }
-    pendingRef.current = null;
-    executeSave(pending);
+
+    while (
+      inFlightPromiseRef.current !== null ||
+      (pendingRef.current !== null && !pendingRef.current.rearmedFromFailure)
+    ) {
+      if (inFlightPromiseRef.current !== null) {
+        await inFlightPromiseRef.current;
+      } else if (
+        pendingRef.current !== null &&
+        !pendingRef.current.rearmedFromFailure
+      ) {
+        clearScheduledTimer();
+        const trailing = pendingRef.current;
+        pendingRef.current = null;
+        await executeSave(trailing);
+      }
+    }
   }, [clearScheduledTimer, executeSave]);
 
   const scheduleSave = useCallback(
@@ -190,7 +229,7 @@ export function useDebouncedTaskDetailsSave({
 
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
-        flush();
+        void flush();
       }, delayMs);
     },
     [buildPendingForCurrentTask, clearScheduledTimer, delayMs, flush],
@@ -199,7 +238,7 @@ export function useDebouncedTaskDetailsSave({
   // Flush any pending edit before switching tasks, or sync external updates when idle.
   useEffect(() => {
     if (activeTaskIdRef.current !== taskId) {
-      flush();
+      void flush();
       activeTaskIdRef.current = taskId;
       lastSavedTitleRef.current = initialTitle;
       lastSavedDescriptionRef.current = initialDescription;
@@ -231,12 +270,17 @@ export function useDebouncedTaskDetailsSave({
     }
   }, [taskId, initialTitle, initialDescription, flush]);
 
+  // Register with the global flush registry so app quit awaits pending saves.
+  useEffect(() => {
+    return registerFlushHandler(flush);
+  }, [flush]);
+
   // Flush pending edit on unmount so edits are never lost.
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      flush();
+      void flush();
     };
   }, [flush]);
 
@@ -279,7 +323,7 @@ export function useDebouncedTaskDetailsSave({
       draftTitleRef.current = trimmed;
       setTitle(trimmed);
     }
-    flush();
+    void flush();
   }, [flush, scheduleSave, taskId]);
 
   return {

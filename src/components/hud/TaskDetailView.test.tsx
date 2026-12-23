@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HUD_TIMINGS } from '../../lib/constants';
+import { flushAllPendingSaves } from '../../lib/flushRegistry';
 import { mockClipboard } from '../../test/setup';
 import type { ProjectSummaryDto, TaskDto } from '../../types/hud';
 import { TaskDetailView } from './TaskDetailView';
@@ -310,5 +311,83 @@ describe('TaskDetailView', () => {
       screen.getByRole('button', { name: 'Confirm delete task' }),
     );
     expect(onDelete).toHaveBeenCalledWith('task-42');
+  });
+
+  it('flushAllPendingSaves() awaits an in-flight task detail save and flushes trailing edits before resolving', async () => {
+    vi.useFakeTimers();
+    const task = makeTask();
+
+    let resolveFirstSave!: (value: TaskDto) => void;
+    const firstSavePromise = new Promise<TaskDto>((resolve) => {
+      resolveFirstSave = resolve;
+    });
+    let resolveTrailingSave!: (value: TaskDto) => void;
+    const trailingSavePromise = new Promise<TaskDto>((resolve) => {
+      resolveTrailingSave = resolve;
+    });
+
+    const onUpdateDetails = vi
+      .fn()
+      .mockReturnValueOnce(firstSavePromise)
+      .mockReturnValueOnce(trailingSavePromise);
+
+    render(
+      <TaskDetailView
+        task={task}
+        isNextAction={false}
+        onBack={vi.fn()}
+        onUpdateDetails={onUpdateDetails}
+        onToggleDone={vi.fn()}
+        onPinAsNext={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+
+    const descInput = screen.getByRole('textbox', {
+      name: 'Task description',
+    });
+
+    // Start first save so it is in-flight
+    fireEvent.change(descInput, { target: { value: 'Draft v1' } });
+    await act(async () => {
+      vi.advanceTimersByTime(HUD_TIMINGS.CONTEXT_DEBOUNCE_MS);
+      await Promise.resolve();
+    });
+    expect(onUpdateDetails).toHaveBeenCalledTimes(1);
+
+    // Queue a trailing edit while v1 is still in flight
+    fireEvent.change(descInput, { target: { value: 'Draft v2 before quit' } });
+
+    let flushResolved = false;
+    const flushPromise = flushAllPendingSaves().then(() => {
+      flushResolved = true;
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(flushResolved).toBe(false);
+
+    // First save settles -> trailing save runs
+    await act(async () => {
+      resolveFirstSave({ ...task, description: 'Draft v1' });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(onUpdateDetails).toHaveBeenCalledTimes(2);
+    expect(onUpdateDetails).toHaveBeenNthCalledWith(2, {
+      id: 'task-42',
+      description: 'Draft v2 before quit',
+    });
+    expect(flushResolved).toBe(false);
+
+    // Trailing save settles -> flush resolves
+    await act(async () => {
+      resolveTrailingSave({ ...task, description: 'Draft v2 before quit' });
+      await flushPromise;
+    });
+
+    expect(flushResolved).toBe(true);
+    expect(screen.getByText('Auto-saved')).toBeInTheDocument();
   });
 });

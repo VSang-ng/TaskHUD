@@ -12,6 +12,8 @@ import { TaskQueue } from './components/hud/TaskQueue';
 import { UndoToast } from './components/hud/UndoToast';
 import { useWindowHeightSync } from './hooks/useWindowHeightSync';
 import { HUD_DIMENSIONS, HUD_EVENTS } from './lib/constants';
+import { flushAllPendingSavesWithTimeout } from './lib/flushRegistry';
+import { ipc } from './lib/ipc';
 import {
   applyHudAlpha,
   computeNextAction,
@@ -140,6 +142,7 @@ export default function App() {
     }
 
     let disposed = false;
+    let quitFlushInProgress = false;
     const unlisteners: UnlistenFn[] = [];
 
     const subscribe = async <T,>(
@@ -190,6 +193,17 @@ export default function App() {
     });
     void subscribe<unknown>(HUD_EVENTS.DATA_CHANGED, () => {
       void refreshFromExternalChange();
+    });
+    void subscribe<unknown>(HUD_EVENTS.FLUSH_BEFORE_QUIT, () => {
+      if (quitFlushInProgress) {
+        return;
+      }
+      quitFlushInProgress = true;
+      void flushAllPendingSavesWithTimeout(1200).finally(() => {
+        void ipc.appQuit().catch(() => {
+          quitFlushInProgress = false;
+        });
+      });
     });
 
     return () => {

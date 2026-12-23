@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HUD_LIMITS, HUD_TIMINGS } from '../lib/constants';
+import { registerFlushHandler } from '../lib/flushRegistry';
 
 export type ContextSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
@@ -14,12 +15,13 @@ export interface UseDebouncedContextSaveResult {
   value: string;
   onChange: (nextValue: string) => void;
   saveStatus: ContextSaveStatus;
-  flush: () => void;
+  flush: () => Promise<void>;
 }
 
 interface PendingSave {
   projectId: string;
   value: string;
+  rearmedFromFailure?: boolean;
 }
 
 /**
@@ -47,6 +49,7 @@ export function useDebouncedContextSave({
   const draftValueRef = useRef<string>(initialValue);
   const pendingRef = useRef<PendingSave | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightPromiseRef = useRef<Promise<void> | null>(null);
   const saveSeqRef = useRef<number>(0);
   const lastSavedSeqRef = useRef<number>(0);
 
@@ -57,76 +60,108 @@ export function useDebouncedContextSave({
     }
   }, []);
 
-  const executeSave = useCallback((targetProjectId: string, targetValue: string) => {
-    const seq = ++saveSeqRef.current;
+  const executeSave = useCallback(
+    (targetProjectId: string, targetValue: string): Promise<void> => {
+      const seq = ++saveSeqRef.current;
 
-    if (isMountedRef.current && targetProjectId === activeProjectIdRef.current) {
-      setSaveStatus('saving');
-    }
-
-    const handleFailure = () => {
       if (
-        seq === saveSeqRef.current &&
+        isMountedRef.current &&
         targetProjectId === activeProjectIdRef.current
       ) {
-        if (
-          pendingRef.current === null &&
-          draftValueRef.current === targetValue
-        ) {
-          pendingRef.current = {
-            projectId: targetProjectId,
-            value: targetValue,
-          };
-        }
-        if (isMountedRef.current) {
-          setSaveStatus('error');
-        }
+        setSaveStatus('saving');
       }
-    };
 
-    Promise.resolve()
-      .then(() => onSaveRef.current(targetProjectId, targetValue))
-      .then((result) => {
-        if (result === null || result === false) {
-          handleFailure();
-          return;
-        }
-
+      const handleFailure = () => {
         if (
-          targetProjectId === activeProjectIdRef.current &&
-          seq >= lastSavedSeqRef.current
-        ) {
-          lastSavedSeqRef.current = seq;
-          lastSavedValueRef.current = targetValue;
-        }
-        if (
-          isMountedRef.current &&
           seq === saveSeqRef.current &&
           targetProjectId === activeProjectIdRef.current
         ) {
-          setSaveStatus('saved');
+          if (
+            pendingRef.current === null &&
+            draftValueRef.current === targetValue
+          ) {
+            pendingRef.current = {
+              projectId: targetProjectId,
+              value: targetValue,
+              rearmedFromFailure: true,
+            };
+          }
+          if (isMountedRef.current) {
+            setSaveStatus('error');
+          }
         }
-      })
-      .catch(() => {
-        handleFailure();
-      });
-  }, []);
+      };
 
-  const flush = useCallback(() => {
+      const savePromise = Promise.resolve()
+        .then(() => onSaveRef.current(targetProjectId, targetValue))
+        .then((result) => {
+          if (result === null || result === false) {
+            handleFailure();
+            return;
+          }
+
+          if (
+            targetProjectId === activeProjectIdRef.current &&
+            seq >= lastSavedSeqRef.current
+          ) {
+            lastSavedSeqRef.current = seq;
+            lastSavedValueRef.current = targetValue;
+          }
+          if (
+            isMountedRef.current &&
+            seq === saveSeqRef.current &&
+            targetProjectId === activeProjectIdRef.current
+          ) {
+            setSaveStatus('saved');
+          }
+        })
+        .catch(() => {
+          handleFailure();
+        })
+        .finally(() => {
+          if (inFlightPromiseRef.current === savePromise) {
+            inFlightPromiseRef.current = null;
+          }
+        });
+
+      inFlightPromiseRef.current = savePromise;
+      return savePromise;
+    },
+    [],
+  );
+
+  const flush = useCallback(async (): Promise<void> => {
     clearScheduledTimer();
-    const pending = pendingRef.current;
-    if (!pending) {
-      return;
+
+    if (inFlightPromiseRef.current === null && pendingRef.current !== null) {
+      const pending = pendingRef.current;
+      pendingRef.current = null;
+      await executeSave(pending.projectId, pending.value);
     }
-    pendingRef.current = null;
-    executeSave(pending.projectId, pending.value);
+
+    while (
+      inFlightPromiseRef.current !== null ||
+      (pendingRef.current !== null && !pendingRef.current.rearmedFromFailure)
+    ) {
+      if (inFlightPromiseRef.current !== null) {
+        await inFlightPromiseRef.current;
+      } else if (
+        pendingRef.current !== null &&
+        !pendingRef.current.rearmedFromFailure
+      ) {
+        clearScheduledTimer();
+        const trailing = pendingRef.current;
+        pendingRef.current = null;
+        await executeSave(trailing.projectId, trailing.value);
+      }
+    }
   }, [clearScheduledTimer, executeSave]);
 
   // Flush any pending edit for the previous project before switching projects,
   // or sync external initialValue updates when no local edit is pending.
   useEffect(() => {
     if (activeProjectIdRef.current !== projectId) {
-      flush();
+      void flush();
       activeProjectIdRef.current = projectId;
       lastSavedSeqRef.current = 0;
       lastSavedValueRef.current = initialValue;
@@ -144,12 +179,17 @@ export function useDebouncedContextSave({
     }
   }, [projectId, initialValue, flush]);
 
+  // Register with the global flush registry so app quit awaits pending saves.
+  useEffect(() => {
+    return registerFlushHandler(flush);
+  }, [flush]);
+
   // Flush pending edit on unmount so edits are never lost.
   useEffect(() => {
     isMountedRef.current = true;
     return () => {
       isMountedRef.current = false;
-      flush();
+      void flush();
     };
   }, [flush]);
 
@@ -175,7 +215,7 @@ export function useDebouncedContextSave({
 
       timerRef.current = setTimeout(() => {
         timerRef.current = null;
-        flush();
+        void flush();
       }, delayMs);
     },
     [clearScheduledTimer, delayMs, flush, projectId],
