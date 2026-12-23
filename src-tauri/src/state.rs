@@ -6,6 +6,7 @@ use rusqlite::Connection;
 use taskhud_core::sync::ObsidianMirror;
 use tauri::menu::CheckMenuItem;
 use tauri::Wry;
+use tauri_plugin_global_shortcut::Shortcut;
 
 use crate::error::{AppError, AppResult};
 use crate::models::dto::{
@@ -121,6 +122,7 @@ pub struct AppState {
     pub tray_always_on_top_item: Arc<Mutex<Option<CheckMenuItem<Wry>>>>,
     pub tray_ghost_item: Arc<Mutex<Option<CheckMenuItem<Wry>>>>,
     pub tray_autostart_item: Arc<Mutex<Option<CheckMenuItem<Wry>>>>,
+    pub registered_shortcuts: Arc<Mutex<[Option<Shortcut>; 3]>>,
     pub obsidian_mirror: Arc<Mutex<Option<Arc<ObsidianMirror>>>>,
     pub obsidian_generation: Arc<AtomicU64>,
 }
@@ -139,6 +141,7 @@ impl AppState {
             tray_always_on_top_item: Arc::new(Mutex::new(None)),
             tray_ghost_item: Arc::new(Mutex::new(None)),
             tray_autostart_item: Arc::new(Mutex::new(None)),
+            registered_shortcuts: Arc::new(Mutex::new([None, None, None])),
             obsidian_mirror: Arc::new(Mutex::new(None)),
             obsidian_generation: Arc::new(AtomicU64::new(0)),
         }
@@ -184,6 +187,21 @@ impl AppState {
 
     pub fn set_hud_mode_cache(&self, mode: HudMode) {
         self.hud_mode.store(encode_hud_mode(mode), Ordering::SeqCst);
+    }
+
+    pub fn get_registered_shortcuts(&self) -> [Option<Shortcut>; 3] {
+        *self
+            .registered_shortcuts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_registered_shortcuts(&self, snapshot: [Option<Shortcut>; 3]) {
+        let mut guard = self
+            .registered_shortcuts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = snapshot;
     }
 
     pub fn is_ghost_mode(&self) -> bool {
