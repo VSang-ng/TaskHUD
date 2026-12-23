@@ -30,11 +30,6 @@ Desktop.ini
 npm-debug.log*
 pnpm-debug.log*
 
-# Local-only design docs & test suites (kept locally, excluded from public Git)
+# Local-only design docs (kept locally, excluded from public Git)
 docs/*.md
 docs/ui-prototype.html
-vitest.config.ts
-src/test/
-src/**/*.test.ts
-src/**/*.test.tsx
-crates/*/tests/

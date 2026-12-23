@@ -1,0 +1,165 @@
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { HUD_TIMINGS } from '../../lib/constants';
+import { mockClipboard } from '../../test/setup';
+import {
+  ContextNoteInput,
+  extractContextCopyText,
+} from './ContextNoteInput';
+
+describe('extractContextCopyText', () => {
+  it('extracts Unix file:line reference from a context note', () => {
+    expect(
+      extractContextCopyText('src/auth/token.rs:124 — missing test coverage'),
+    ).toBe('src/auth/token.rs:124');
+  });
+
+  it('extracts Windows file:line reference with backslashes', () => {
+    expect(
+      extractContextCopyText('Inspect src\\window.rs:42 before resize'),
+    ).toBe('src\\window.rs:42');
+  });
+
+  it('falls back to trimmed plain prose when no file:line pattern exists', () => {
+    expect(extractContextCopyText('  Waiting on design sign-off  ')).toBe(
+      'Waiting on design sign-off',
+    );
+  });
+
+  it('returns an empty string for blank input', () => {
+    expect(extractContextCopyText('')).toBe('');
+    expect(extractContextCopyText('   \t\n  ')).toBe('');
+  });
+});
+
+describe('ContextNoteInput', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('debounces typing and triggers onSave after 400ms', async () => {
+    vi.useFakeTimers();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <ContextNoteInput
+        projectId="proj-1"
+        value=""
+        onSave={onSave}
+      />,
+    );
+
+    const textarea = screen.getByRole('textbox', {
+      name: 'Working context note',
+    });
+
+    fireEvent.change(textarea, {
+      target: { value: 'src/auth/token.rs:124 — verify refresh' },
+    });
+
+    expect(onSave).not.toHaveBeenCalled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(HUD_TIMINGS.CONTEXT_DEBOUNCE_MS - 1);
+    });
+    expect(onSave).not.toHaveBeenCalled();
+
+    await act(async () => {
+      vi.advanceTimersByTime(1);
+      await Promise.resolve();
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith(
+      'proj-1',
+      'src/auth/token.rs:124 — verify refresh',
+    );
+  });
+
+  it('flushes pending edits immediately on blur without duplicate save after 400ms', async () => {
+    vi.useFakeTimers();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+
+    render(
+      <ContextNoteInput
+        projectId="proj-1"
+        value="Initial note"
+        onSave={onSave}
+      />,
+    );
+
+    const textarea = screen.getByRole('textbox', {
+      name: 'Working context note',
+    });
+
+    fireEvent.change(textarea, {
+      target: { value: 'src\\window.rs:42 — check ghost toggle' },
+    });
+    expect(onSave).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.blur(textarea);
+      await Promise.resolve();
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave).toHaveBeenCalledWith(
+      'proj-1',
+      'src\\window.rs:42 — check ghost toggle',
+    );
+
+    await act(async () => {
+      vi.advanceTimersByTime(HUD_TIMINGS.CONTEXT_DEBOUNCE_MS);
+      await Promise.resolve();
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+  });
+
+  it('copies extracted path:line on 1-click Copy and displays Copied! feedback', async () => {
+    vi.useFakeTimers();
+    const clipboard = mockClipboard();
+    const onSave = vi.fn();
+
+    render(
+      <ContextNoteInput
+        projectId="proj-1"
+        value="src/auth/token.rs:124 — check expiry edge case"
+        onSave={onSave}
+      />,
+    );
+
+    const copyButton = screen.getByRole('button', {
+      name: 'Copy path src/auth/token.rs:124',
+    });
+
+    await act(async () => {
+      fireEvent.click(copyButton);
+      await Promise.resolve();
+    });
+
+    expect(clipboard.writeText).toHaveBeenCalledTimes(1);
+    expect(clipboard.writeText).toHaveBeenCalledWith('src/auth/token.rs:124');
+    expect(screen.getByText('Copied!')).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(HUD_TIMINGS.COPY_FEEDBACK_MS);
+    });
+    expect(screen.queryByText('Copied!')).not.toBeInTheDocument();
+  });
+
+  it('disables the Copy button when the context note is empty', () => {
+    render(
+      <ContextNoteInput
+        projectId="proj-1"
+        value="   "
+        onSave={vi.fn()}
+      />,
+    );
+
+    const copyButton = screen.getByRole('button', {
+      name: 'Copy context note',
+    });
+    expect(copyButton).toBeDisabled();
+  });
+});
