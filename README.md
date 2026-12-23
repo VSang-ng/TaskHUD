@@ -4,10 +4,11 @@
 
 **A local-first, always-on-top floating Rust/Tauri v2 HUD for multi-project developers.**
 
+[![CI](https://github.com/VSang-ng/TaskHUD/actions/workflows/ci.yml/badge.svg)](https://github.com/VSang-ng/TaskHUD/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/VSang-ng/TaskHUD?color=F59E0B&logo=github)](https://github.com/VSang-ng/TaskHUD/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-Workspace-DEA584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8D8?logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite&logoColor=white)](https://www.sqlite.org/wal.html)
-[![Tests](https://img.shields.io/badge/Tests-71%20Passing-10B981?logo=rust&logoColor=white)](#installation--build-from-source)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?logo=windows&logoColor=white)](#installation--build-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B.svg)](./LICENSE)
 
@@ -193,6 +194,17 @@ Enable Obsidian Mirror in TaskHUD Settings by selecting a folder inside your Obs
 ---
 
 ## Installation & Build from Source
+
+### Option 1 — Install via Scoop (Desktop HUD + `hud` CLI + `taskhud-mcp` on `PATH`)
+
+```powershell
+scoop bucket add taskhud https://github.com/VSang-ng/TaskHUD
+scoop install taskhud/taskhud
+```
+
+### Option 2 — Direct Download (GitHub Releases)
+
+Download the latest Windows installer (`TaskHUD_*_x64-setup.exe` or `.msi`) and optional standalone `hud.exe` / `taskhud-mcp.exe` binaries from **[GitHub Releases](https://github.com/VSang-ng/TaskHUD/releases/latest)**.
 
 > **Windows SmartScreen Notice:** Pre-built GitHub Release installers (`.exe` / `.msi`) are unsigned open-source binaries, so Windows Defender SmartScreen may display *"Windows protected your PC"*. Click **More info → Run anyway** to proceed, verify the download against the release's `SHA256SUMS.txt`, or build directly from source below.
 

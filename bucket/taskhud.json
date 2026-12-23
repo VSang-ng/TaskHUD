@@ -1,0 +1,53 @@
+{
+  "version": "1.4.0",
+  "description": "Local-first always-on-top floating Rust/Tauri v2 HUD for multi-project developers, with CLI and local MCP server.",
+  "homepage": "https://github.com/VSang-ng/TaskHUD",
+  "license": "MIT",
+  "architecture": {
+    "64bit": {
+      "url": [
+        "https://github.com/VSang-ng/TaskHUD/releases/download/v1.4.0/TaskHUD_1.4.0_x64_en-US.msi",
+        "https://github.com/VSang-ng/TaskHUD/releases/download/v1.4.0/hud.exe",
+        "https://github.com/VSang-ng/TaskHUD/releases/download/v1.4.0/taskhud-mcp.exe"
+      ],
+      "hash": [
+        "a7acd325331298e6c90c9009b69dbba6c3d103e795ea19c5a70a438b38eae00c",
+        "723dbc86d8ae69ec36f3546179f68bdc4001cac5bb0f2364b60a8ca785c55c8c",
+        "801fb345960c93f9e859f8761da43323c20740d22fbf725159cc6f69fe0d7b11"
+      ]
+    }
+  },
+  "pre_install": [
+    "$exe = Get-ChildItem -Path $dir -Filter 'taskhud.exe' -Recurse -File | Select-Object -First 1",
+    "if ($exe -and $exe.DirectoryName -ne $dir) { Move-Item -Path $exe.FullName -Destination \"$dir\\taskhud.exe\" -Force }",
+    "Remove-Item -Path \"$dir\\PFiles\", \"$dir\\SourceDir\" -Recurse -Force -ErrorAction SilentlyContinue"
+  ],
+  "bin": [
+    "taskhud.exe",
+    "hud.exe",
+    "taskhud-mcp.exe"
+  ],
+  "shortcuts": [
+    [
+      "taskhud.exe",
+      "TaskHUD"
+    ]
+  ],
+  "checkver": {
+    "github": "https://github.com/VSang-ng/TaskHUD"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": [
+          "https://github.com/VSang-ng/TaskHUD/releases/download/v$version/TaskHUD_$version_x64_en-US.msi",
+          "https://github.com/VSang-ng/TaskHUD/releases/download/v$version/hud.exe",
+          "https://github.com/VSang-ng/TaskHUD/releases/download/v$version/taskhud-mcp.exe"
+        ],
+        "hash": {
+          "url": "https://github.com/VSang-ng/TaskHUD/releases/download/v$version/SHA256SUMS.txt"
+        }
+      }
+    }
+  }
+}
