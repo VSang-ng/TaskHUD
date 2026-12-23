@@ -61,10 +61,13 @@ fn assert_success_stdout(output: &Output, context: &str) -> String {
 fn cli_binary_version_and_seeded_quickstart_workflow_e2e() {
     let data_dir = TempDirGuard::new("workflow");
 
-    // 1. `hud --version` outputs `hud 1.4.0`.
+    // 1. `hud --version` outputs `hud <CARGO_PKG_VERSION>`.
     let version_out =
         assert_success_stdout(&run_hud(data_dir.path(), &["--version"]), "hud --version");
-    assert_eq!(version_out.trim(), "hud 1.4.0");
+    assert_eq!(
+        version_out.trim(),
+        format!("hud {}", env!("CARGO_PKG_VERSION"))
+    );
 
     // 2. `hud next --json` verifies English `TaskHUD Quickstart` seed.
     let next_json_raw = assert_success_stdout(

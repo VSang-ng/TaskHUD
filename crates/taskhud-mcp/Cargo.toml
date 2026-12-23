@@ -1,6 +1,6 @@
 [package]
 name = "taskhud-mcp"
-version = "1.4.0"
+version = "1.4.1"
 description = "Local stdio JSON-RPC 2.0 MCP server for TaskHUD"
 authors = ["TaskHUD"]
 edition = "2021"
