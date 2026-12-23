@@ -47,7 +47,9 @@ export function useDebouncedTaskDetailsSave({
 
   const isMountedRef = useRef<boolean>(true);
   const onSaveRef = useRef(onSave);
-  onSaveRef.current = onSave;
+  useEffect(() => {
+    onSaveRef.current = onSave;
+  }, [onSave]);
 
   const activeTaskIdRef = useRef<string>(taskId);
   const lastSavedTitleRef = useRef<string>(initialTitle);
