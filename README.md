@@ -159,6 +159,14 @@ Build `taskhud-mcp` (see [Build from Source](#installation--build-from-source)) 
 
 > **Tip:** Set `"env": { "TASKHUD_DATA_DIR": "C:\\custom\\path" }` if you want to isolate a portable database.
 
+### Glama MCP Directory
+
+View `taskhud-mcp` on [Glama MCP Servers](https://glama.ai/mcp/servers/VSang-ng/TaskHUD) to browse its exposed tools, inspect its quality score, or test it online with [MCP Inspector](https://glama.ai/mcp/inspector):
+
+<a href="https://glama.ai/mcp/servers/VSang-ng/TaskHUD">
+  <img width="380" height="200" src="https://glama.ai/mcp/servers/VSang-ng/TaskHUD/badge" alt="taskhud-mcp MCP server" />
+</a>
+
 ---
 
 ## Obsidian / Markdown 2-Way Mirror
