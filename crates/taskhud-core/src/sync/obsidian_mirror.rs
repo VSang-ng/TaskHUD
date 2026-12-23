@@ -1663,4 +1663,454 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base_dir);
     }
+
+    #[test]
+    fn helpers_filter_conflict_archive_and_normalize_keys_and_timestamps() {
+        assert!(is_syncable_markdown_path(Path::new(
+            "vault/alpha-12345678.md"
+        )));
+        assert!(!is_syncable_markdown_path(Path::new(
+            "vault/alpha-12345678.conflict.md"
+        )));
+        assert!(!is_syncable_markdown_path(Path::new(
+            "vault/alpha-12345678.conflict-20261223-120000.md"
+        )));
+        assert!(!is_syncable_markdown_path(Path::new(
+            "vault/.taskhud-archive/alpha-12345678.md"
+        )));
+        assert!(!is_syncable_markdown_path(Path::new(
+            "vault/.taskhud-archive/alpha-12345678.conflict-20261223-120000.md"
+        )));
+        assert!(!is_syncable_markdown_path(Path::new("vault/notes.txt")));
+
+        assert_eq!(format_utc_timestamp_compact(0), "19700101-000000");
+        assert_eq!(
+            format_utc_timestamp_compact(1_709_210_096),
+            "20240229-123456"
+        );
+
+        let temp_vault =
+            std::env::temp_dir().join(format!("taskhud_norm_key_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_vault).expect("create temp vault");
+        let k1 = normalize_vault_dir_key(&temp_vault);
+        let k2 = normalize_vault_dir_key(&temp_vault.join("."));
+        assert_eq!(k1, k2);
+        #[cfg(target_os = "windows")]
+        {
+            assert!(!k1.starts_with(r"\\?\"));
+            let slash_variant = PathBuf::from(k1.replace('\\', "/") + "/");
+            assert_eq!(k1, normalize_vault_dir_key(&slash_variant));
+        }
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[test]
+    fn at01_concurrent_both_changed_conflict_preserves_all_edits_in_both_race_orders() {
+        for db_first in [true, false] {
+            let temp_vault = std::env::temp_dir().join(format!(
+                "taskhud_at01_{}_{}",
+                if db_first { "db_first" } else { "file_first" },
+                uuid::Uuid::new_v4()
+            ));
+
+            let mut conn = open_test_db();
+            let proj = projects_repo::create_project(&mut conn, "Race Project", "#F59E0B")
+                .expect("create project");
+            let t1 = tasks_repo::create_task(&mut conn, &proj.id, "T1 original").expect("t1");
+
+            let mut hashes = HashMap::new();
+            assert_eq!(
+                sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("initial sync"),
+                1
+            );
+
+            let file_path = temp_vault.join(project_filename(&proj.name, &proj.id));
+            let base_md = fs::read_to_string(&file_path).expect("read base md");
+
+            // Side 1 (Obsidian disk): modify T1 and add T_obs without TaskHUD id comment.
+            let disk_edited = base_md.replace("T1 original", "T1 edited in Obsidian")
+                + "- [ ] T_obs added in Obsidian\n";
+            fs::write(&file_path, disk_edited.as_bytes()).expect("write disk edits");
+
+            // Side 2 (SQLite DB): create T_db concurrently.
+            let t_db = tasks_repo::create_task(&mut conn, &proj.id, "T_db added in SQLite")
+                .expect("create T_db");
+
+            if db_first {
+                let written = sync_db_to_vault_once(&conn, &temp_vault, &mut hashes)
+                    .expect("db_first sync_db_to_vault_once");
+                assert_eq!(written, 1);
+                let second = sync_file_to_db_once(&mut conn, &file_path, &mut hashes)
+                    .expect("db_first follow-up sync_file_to_db_once");
+                assert!(!second, "follow-up file sync must be an echo no-op");
+            } else {
+                let imported = sync_file_to_db_once(&mut conn, &file_path, &mut hashes)
+                    .expect("file_first sync_file_to_db_once");
+                assert!(imported);
+                let second = sync_db_to_vault_once(&conn, &temp_vault, &mut hashes)
+                    .expect("file_first follow-up sync_db_to_vault_once");
+                assert_eq!(second, 0, "follow-up db sync must be a no-op");
+            }
+
+            // Assert T1 edit, T_obs, and T_db ALL survived in SQLite.
+            let tasks = tasks_repo::list_tasks_for_project(&conn, &proj.id).expect("list tasks");
+            assert_eq!(tasks.len(), 3, "Expected all 3 tasks to survive merge");
+            assert!(
+                tasks
+                    .iter()
+                    .any(|t| t.id == t1.id && t.title == "T1 edited in Obsidian"),
+                "T1 edit from Obsidian must survive"
+            );
+            assert!(
+                tasks.iter().any(|t| t.title == "T_obs added in Obsidian"),
+                "T_obs from Obsidian must survive"
+            );
+            assert!(
+                tasks
+                    .iter()
+                    .any(|t| t.id == t_db.id && t.title == "T_db added in SQLite"),
+                "T_db from SQLite must survive"
+            );
+
+            // Assert merged `.md` file contains all 3 tasks with stamped IDs.
+            let merged_md = fs::read_to_string(&file_path).expect("read merged md");
+            assert!(merged_md.contains("T1 edited in Obsidian"));
+            assert!(merged_md.contains("T_obs added in Obsidian"));
+            assert!(merged_md.contains("T_db added in SQLite"));
+
+            // Assert `.conflict.md` snapshot exists with pre-merge DB content and is ignored.
+            let proj_file_name = project_filename(&proj.name, &proj.id);
+            let stem = file_stem_without_md(&proj_file_name);
+            let conflict_path = temp_vault.join(format!("{stem}.conflict.md"));
+            assert!(
+                conflict_path.is_file(),
+                "Expected conflict copy at {}",
+                conflict_path.display()
+            );
+            let conflict_md = fs::read_to_string(&conflict_path).expect("read conflict copy");
+            assert!(conflict_md.contains("T1 original"));
+            assert!(conflict_md.contains("T_db added in SQLite"));
+
+            // Subsequent syncs ignore `.conflict.md` and perform 0 writes.
+            assert!(
+                !sync_file_to_db_once(&mut conn, &conflict_path, &mut hashes)
+                    .expect("conflict copy must be ignored")
+            );
+            assert_eq!(
+                sync_db_to_vault_once(&conn, &temp_vault, &mut hashes)
+                    .expect("subsequent sync must be no-op"),
+                0
+            );
+            assert_eq!(
+                projects_repo::list_project_summaries(&conn)
+                    .expect("list projects")
+                    .len(),
+                1
+            );
+
+            let _ = fs::remove_dir_all(&temp_vault);
+        }
+    }
+
+    #[test]
+    fn at02_deleted_project_archives_cleanly_and_handles_delete_vs_edit_conflict() {
+        let temp_vault =
+            std::env::temp_dir().join(format!("taskhud_at02_unit_{}", uuid::Uuid::new_v4()));
+
+        let mut conn = open_test_db();
+        let clean_proj = projects_repo::create_project(&mut conn, "Archive Clean", "#10B981")
+            .expect("clean project");
+        tasks_repo::create_task(&mut conn, &clean_proj.id, "Clean task").expect("clean task");
+
+        let conflict_proj = projects_repo::create_project(&mut conn, "Archive Conflict", "#38BDF8")
+            .expect("conflict project");
+        tasks_repo::create_task(&mut conn, &conflict_proj.id, "Original conflict task")
+            .expect("conflict task");
+
+        let mut hashes = HashMap::new();
+        assert_eq!(
+            sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("initial sync"),
+            2
+        );
+
+        let clean_file_name = project_filename(&clean_proj.name, &clean_proj.id);
+        let clean_path = temp_vault.join(&clean_file_name);
+        let conflict_file_name = project_filename(&conflict_proj.name, &conflict_proj.id);
+        let conflict_path = temp_vault.join(&conflict_file_name);
+
+        // Edit conflict_proj on disk before deleting both projects in SQLite.
+        let edited_conflict = format!(
+            "{}- [ ] Unsaved Obsidian edit before delete\n",
+            fs::read_to_string(&conflict_path).expect("read conflict file")
+        );
+        fs::write(&conflict_path, edited_conflict.as_bytes()).expect("write conflict edit");
+
+        projects_repo::delete_project(&mut conn, &clean_proj.id).expect("delete clean_proj");
+        projects_repo::delete_project(&mut conn, &conflict_proj.id).expect("delete conflict_proj");
+
+        // Reconcile archives both files without resurrecting either project.
+        let ops = sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("archive sync");
+        assert_eq!(ops, 2);
+
+        assert!(
+            projects_repo::list_project_summaries(&conn)
+                .expect("list projects")
+                .is_empty(),
+            "Deleted projects must never resurrect"
+        );
+        assert!(!clean_path.exists());
+        assert!(!conflict_path.exists());
+
+        let archive_dir = temp_vault.join(ARCHIVE_DIR_NAME);
+        let archived_clean = archive_dir.join(&clean_file_name);
+        assert!(
+            archived_clean.is_file(),
+            "Cleanly deleted project must archive to .taskhud-archive/<file_name>"
+        );
+
+        let conflict_stem = file_stem_without_md(&conflict_file_name);
+        let archived_conflicts: Vec<PathBuf> = fs::read_dir(&archive_dir)
+            .expect("read archive dir")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with(&format!("{conflict_stem}.conflict-")))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(
+            archived_conflicts.len(),
+            1,
+            "Delete-vs-edit conflict must move to .taskhud-archive/<stem>.conflict-<ts>.md"
+        );
+        let archived_conflict_text =
+            fs::read_to_string(&archived_conflicts[0]).expect("read archived conflict");
+        assert!(archived_conflict_text.contains("Unsaved Obsidian edit before delete"));
+
+        // Sync state rows are deleted so future syncs remain strict no-ops.
+        let vault_key = normalize_vault_dir_key(&temp_vault);
+        assert!(load_sync_states_for_vault(&conn, &vault_key)
+            .expect("load states")
+            .is_empty());
+        assert_eq!(
+            sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("post-archive no-op"),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[test]
+    fn v2_to_v3_first_upgrade_handles_crlf_noop_and_divergent_conflict() {
+        let temp_vault =
+            std::env::temp_dir().join(format!("taskhud_v2_v3_upgrade_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_vault).expect("create vault");
+
+        let mut conn = open_test_db();
+        let same_proj =
+            projects_repo::create_project(&mut conn, "CRLF Same", "#10B981").expect("same project");
+        let same_t1 = tasks_repo::create_task(&mut conn, &same_proj.id, "Same task").expect("t1");
+
+        let diff_proj = projects_repo::create_project(&mut conn, "Offline Diverged", "#F59E0B")
+            .expect("diff project");
+        let diff_t_db =
+            tasks_repo::create_task(&mut conn, &diff_proj.id, "DB offline task").expect("db task");
+
+        // Write pre-v3 disk files with NO obsidian_sync_state rows yet.
+        let same_summary = projects_repo::get_project_summary(&conn, &same_proj.id).expect("sum");
+        let same_tasks = tasks_repo::list_tasks_for_project(&conn, &same_proj.id).expect("tasks");
+        let same_md_crlf =
+            serialize_project_markdown(&same_summary, &same_tasks).replace('\n', "\r\n");
+        let same_path = temp_vault.join(project_filename(&same_proj.name, &same_proj.id));
+        fs::write(&same_path, same_md_crlf.as_bytes()).expect("write crlf file");
+
+        let diff_summary = projects_repo::get_project_summary(&conn, &diff_proj.id).expect("sum");
+        let diff_md_disk = format!(
+            "{}- [ ] Disk offline task\n",
+            serialize_project_markdown(&diff_summary, &[])
+        );
+        let diff_path = temp_vault.join(project_filename(&diff_proj.name, &diff_proj.id));
+        fs::write(&diff_path, diff_md_disk.as_bytes()).expect("write divergent file");
+
+        let orig_updated_at = same_summary.updated_at;
+        let orig_task_updated = same_t1.updated_at;
+
+        let mut hashes = HashMap::new();
+        let written =
+            sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("first v3 reconcile");
+        // Only the divergent project should write (the CRLF-identical project is a strict no-op).
+        assert_eq!(written, 1);
+
+        let same_after =
+            projects_repo::get_project_summary(&conn, &same_proj.id).expect("same after");
+        let same_tasks_after =
+            tasks_repo::list_tasks_for_project(&conn, &same_proj.id).expect("same tasks after");
+        assert_eq!(same_after.updated_at, orig_updated_at);
+        assert_eq!(same_tasks_after[0].updated_at, orig_task_updated);
+
+        // Divergent project must preserve BOTH the offline DB task and the offline disk task.
+        let diff_tasks_after =
+            tasks_repo::list_tasks_for_project(&conn, &diff_proj.id).expect("diff tasks after");
+        assert_eq!(diff_tasks_after.len(), 2);
+        assert!(diff_tasks_after.iter().any(|t| t.id == diff_t_db.id));
+        assert!(diff_tasks_after
+            .iter()
+            .any(|t| t.title == "Disk offline task"));
+
+        let diff_file_name = project_filename(&diff_proj.name, &diff_proj.id);
+        let diff_stem = file_stem_without_md(&diff_file_name);
+        assert!(temp_vault
+            .join(format!("{diff_stem}.conflict.md"))
+            .is_file());
+
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[test]
+    fn at06_mirror_mass_delete_guard_and_deleted_on_disk_reexport() {
+        let temp_vault =
+            std::env::temp_dir().join(format!("taskhud_at06_guard_{}", uuid::Uuid::new_v4()));
+
+        let mut conn = open_test_db();
+        let proj = projects_repo::create_project(&mut conn, "Protected Four", "#F59E0B")
+            .expect("create project");
+        for idx in 1..=4 {
+            tasks_repo::create_task(&mut conn, &proj.id, &format!("Task {idx}")).expect("task");
+        }
+
+        let mut hashes = HashMap::new();
+        assert_eq!(
+            sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("initial sync"),
+            1
+        );
+
+        let file_path = temp_vault.join(project_filename(&proj.name, &proj.id));
+        let truncated_md = format!(
+            "---\nid: \"{}\"\nname: \"Protected Four\"\nstatus: active\ncolor: \"#F59E0B\"\nsort_order: 0\ncontext_note: \"\"\n---\n\n# Protected Four\n",
+            proj.id
+        );
+        fs::write(&file_path, truncated_md.as_bytes()).expect("truncate md to 0 tasks");
+
+        // Live single-file sync refuses mass-delete, preserves all 4 DB tasks and truncated disk.
+        let file_err = sync_file_to_db_once(&mut conn, &file_path, &mut hashes);
+        assert!(
+            matches!(file_err, Err(AppError::ValidationError(_))),
+            "Expected mass-delete guard ValidationError, got: {file_err:?}"
+        );
+        assert_eq!(
+            tasks_repo::list_tasks_for_project(&conn, &proj.id)
+                .expect("list tasks")
+                .len(),
+            4
+        );
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("read disk"),
+            truncated_md,
+            "Disk file must not be wiped/overwritten on guard rejection"
+        );
+
+        // Full-vault reconcile also skips safely without wiping DB or overwriting disk.
+        assert_eq!(
+            sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("vault reconcile"),
+            0
+        );
+        assert_eq!(
+            tasks_repo::list_tasks_for_project(&conn, &proj.id)
+                .expect("list tasks after vault sync")
+                .len(),
+            4
+        );
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("read disk after vault sync"),
+            truncated_md
+        );
+
+        // Case 6: Deleting the `.md` file on disk must NOT delete SQLite project; re-exports it.
+        fs::remove_file(&file_path).expect("delete md on disk");
+        assert_eq!(
+            sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("re-export missing md"),
+            1
+        );
+        assert!(file_path.is_file());
+        assert_eq!(
+            tasks_repo::list_tasks_for_project(&conn, &proj.id)
+                .expect("db tasks intact")
+                .len(),
+            4
+        );
+
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[test]
+    fn duplicate_project_id_and_non_utf8_files_are_guarded_without_silent_deletion() {
+        let temp_vault =
+            std::env::temp_dir().join(format!("taskhud_dup_id_guard_{}", uuid::Uuid::new_v4()));
+
+        let mut conn = open_test_db();
+        let dup_proj =
+            projects_repo::create_project(&mut conn, "Dup Project", "#F59E0B").expect("dup proj");
+        tasks_repo::create_task(&mut conn, &dup_proj.id, "Original dup task").expect("t1");
+
+        let ok_proj =
+            projects_repo::create_project(&mut conn, "Healthy Project", "#10B981").expect("ok");
+        tasks_repo::create_task(&mut conn, &ok_proj.id, "Healthy task").expect("t2");
+
+        let mut hashes = HashMap::new();
+        assert_eq!(
+            sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("initial sync"),
+            2
+        );
+
+        let orig_dup_path = temp_vault.join(project_filename(&dup_proj.name, &dup_proj.id));
+        let copy_dup_path = temp_vault.join("dup-project-manual-copy.md");
+        let orig_content = fs::read_to_string(&orig_dup_path).expect("read orig dup");
+        let copy_content = format!("{orig_content}- [ ] Edited in duplicate copy\n");
+        fs::write(&copy_dup_path, copy_content.as_bytes()).expect("write duplicate copy");
+
+        // Drop a non-UTF-8 unrelated `.md` file into the vault.
+        let binary_md = temp_vault.join("binary-unrelated.md");
+        fs::write(&binary_md, [0xFFu8, 0xFE, 0x80, 0x00]).expect("write non-utf8 md");
+
+        // Modify both projects in DB.
+        tasks_repo::create_task(&mut conn, &dup_proj.id, "DB task during dup").expect("db dup");
+        tasks_repo::create_task(&mut conn, &ok_proj.id, "DB task healthy").expect("db ok");
+
+        // Full reconcile must skip dup_proj (neither file deleted/overwritten) and still sync ok_proj.
+        let written = sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("reconcile");
+        assert_eq!(written, 1, "Only Healthy Project should be written");
+        assert!(
+            orig_dup_path.is_file(),
+            "Original dup file must not be deleted"
+        );
+        assert!(
+            copy_dup_path.is_file(),
+            "Duplicate copy must not be deleted"
+        );
+        assert_eq!(
+            fs::read_to_string(&orig_dup_path).expect("read orig after"),
+            orig_content
+        );
+        assert_eq!(
+            fs::read_to_string(&copy_dup_path).expect("read copy after"),
+            copy_content
+        );
+
+        let ok_path = temp_vault.join(project_filename(&ok_proj.name, &ok_proj.id));
+        assert!(fs::read_to_string(&ok_path)
+            .expect("read healthy")
+            .contains("DB task healthy"));
+
+        // Single-file sync also skips duplicate-ID files and non-UTF-8 files cleanly.
+        assert!(
+            !sync_file_to_db_once(&mut conn, &copy_dup_path, &mut hashes)
+                .expect("skip duplicate in single-file sync")
+        );
+        assert!(!sync_file_to_db_once(&mut conn, &binary_md, &mut hashes)
+            .expect("skip non-utf8 in single-file sync"));
+
+        let _ = fs::remove_dir_all(&temp_vault);
+    }
 }

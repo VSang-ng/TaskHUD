@@ -5,8 +5,10 @@
 //! - Obsidian Vault mirror echo-loop prevention & external edit detection
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use taskhud_core::db::{
     self, configure_connection, get_data_version, init_database, projects_repo, settings_repo,
@@ -20,7 +22,7 @@ use taskhud_core::rusqlite::Connection;
 use taskhud_core::sync::{
     export_json_to_file, export_markdown_folder, import_json_from_file, import_json_snapshot,
     import_markdown_folder, project_filename, sync_db_to_vault_once, sync_file_to_db_once,
-    ObsidianMirror,
+    ObsidianMirror, ARCHIVE_DIR_NAME,
 };
 use uuid::Uuid;
 
@@ -598,4 +600,264 @@ fn backup_json_markdown_and_obsidian_mirror_e2e() {
     assert_eq!(mirror.sync_now().expect("sync_now with no diff"), 0);
     mirror.stop();
     assert!(!mirror.status().enabled);
+}
+
+#[test]
+fn at02_live_and_offline_project_delete_archives_and_never_resurrects_e2e() {
+    let dir = TempDirGuard::new("at02_archive_e2e");
+    let data_dir = dir.path().join("data");
+    let vault_dir = dir.path().join("vault");
+    let db_path = data_dir.join(DB_FILENAME);
+
+    let mut conn = init_database(&data_dir).expect("init wal db");
+    let live_proj =
+        projects_repo::create_project(&mut conn, "Live Delete Project", "#10B981").expect("live");
+    tasks_repo::create_task(&mut conn, &live_proj.id, "Live task").expect("live task");
+
+    let offline_proj =
+        projects_repo::create_project(&mut conn, "Offline Delete Project", "#38BDF8")
+            .expect("offline");
+    tasks_repo::create_task(&mut conn, &offline_proj.id, "Offline task").expect("offline task");
+
+    let conflict_proj = projects_repo::create_project(&mut conn, "Offline Edit Delete", "#F59E0B")
+        .expect("conflict");
+    tasks_repo::create_task(&mut conn, &conflict_proj.id, "Conflict base task")
+        .expect("conflict task");
+
+    let live_file_name = project_filename(&live_proj.name, &live_proj.id);
+    let offline_file_name = project_filename(&offline_proj.name, &offline_proj.id);
+    let conflict_file_name = project_filename(&conflict_proj.name, &conflict_proj.id);
+
+    // 1. Start live mirror, verify all 3 files exported, then delete `live_proj` while running.
+    {
+        let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("start 1");
+        assert!(vault_dir.join(&live_file_name).is_file());
+        assert!(vault_dir.join(&offline_file_name).is_file());
+        assert!(vault_dir.join(&conflict_file_name).is_file());
+
+        projects_repo::delete_project(&mut conn, &live_proj.id).expect("delete live_proj");
+
+        let archived_live = vault_dir.join(ARCHIVE_DIR_NAME).join(&live_file_name);
+        let mut archived = false;
+        for _ in 0..30 {
+            if archived_live.is_file() && !vault_dir.join(&live_file_name).exists() {
+                archived = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            archived,
+            "Live mirror must archive deleted project to .taskhud-archive/"
+        );
+        assert!(
+            projects_repo::get_project_summary(&conn, &live_proj.id).is_err(),
+            "Live-deleted project must not resurrect"
+        );
+        mirror.stop();
+    }
+
+    // Verify obsidian_sync_state rows survived mirror stop for remaining projects.
+    let remaining_sync_rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM obsidian_sync_state", [], |row| {
+            row.get(0)
+        })
+        .expect("count sync_state rows after stop");
+    assert!(
+        remaining_sync_rows >= 2,
+        "Stopping mirror must NOT clear obsidian_sync_state"
+    );
+
+    // 2. While mirror is stopped: delete `offline_proj` cleanly AND edit + delete `conflict_proj`.
+    projects_repo::delete_project(&mut conn, &offline_proj.id).expect("offline delete");
+
+    let conflict_file_path = vault_dir.join(&conflict_file_name);
+    let edited_conflict = format!(
+        "{}- [ ] Edited offline before delete\n",
+        fs::read_to_string(&conflict_file_path).expect("read conflict file")
+    );
+    fs::write(&conflict_file_path, edited_conflict.as_bytes()).expect("write offline edit");
+    projects_repo::delete_project(&mut conn, &conflict_proj.id).expect("offline conflict delete");
+
+    // 3. Restart mirror -> both deleted projects archive cleanly without resurrection.
+    {
+        let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("start 2");
+        assert!(
+            projects_repo::get_project_summary(&conn, &live_proj.id).is_err(),
+            "Live-deleted project must stay deleted across restart"
+        );
+        assert!(
+            projects_repo::get_project_summary(&conn, &offline_proj.id).is_err(),
+            "Offline-deleted project must NOT resurrect on restart"
+        );
+        assert!(
+            projects_repo::get_project_summary(&conn, &conflict_proj.id).is_err(),
+            "Offline edit+delete project must NOT resurrect on restart"
+        );
+
+        assert!(!vault_dir.join(&offline_file_name).exists());
+        assert!(!conflict_file_path.exists());
+
+        let archive_dir = vault_dir.join(ARCHIVE_DIR_NAME);
+        assert!(archive_dir.join(&offline_file_name).is_file());
+
+        let conflict_stem = conflict_file_name.trim_end_matches(".md");
+        let archived_conflict_files: Vec<PathBuf> = fs::read_dir(&archive_dir)
+            .expect("read archive dir")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.starts_with(&format!("{conflict_stem}.conflict-")))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(archived_conflict_files.len(), 1);
+        assert!(fs::read_to_string(&archived_conflict_files[0])
+            .expect("read archived conflict")
+            .contains("Edited offline before delete"));
+
+        mirror.stop();
+    }
+}
+
+#[test]
+fn at03_mtime_bump_is_noop_and_offline_both_side_edits_preserve_conflict_e2e() {
+    let dir = TempDirGuard::new("at03_mtime_and_conflict_e2e");
+    let data_dir = dir.path().join("data");
+    let vault_dir = dir.path().join("vault");
+    let db_path = data_dir.join(DB_FILENAME);
+
+    let mut conn = init_database(&data_dir).expect("init wal db");
+    let proj =
+        projects_repo::create_project(&mut conn, "Stable Sync", "#F59E0B").expect("create proj");
+    let t1 = tasks_repo::create_task(&mut conn, &proj.id, "Task Alpha").expect("t1");
+    let t2 = tasks_repo::create_task(&mut conn, &proj.id, "Task Beta").expect("t2");
+    let file_name = project_filename(&proj.name, &proj.id);
+    let file_path = vault_dir.join(&file_name);
+
+    // 1. Initial sync via live ObsidianMirror, then stop.
+    {
+        let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("start 1");
+        assert!(file_path.is_file());
+        mirror.stop();
+    }
+
+    let proj_before = projects_repo::get_project_summary(&conn, &proj.id).expect("proj before");
+    let tasks_before = tasks_repo::list_tasks_for_project(&conn, &proj.id).expect("tasks before");
+    assert_eq!(tasks_before.len(), 2);
+
+    // 2. Bump file mtime +10s with unchanged bytes and restart mirror -> strict 0-import no-op.
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .expect("open file for set_modified");
+        file.set_modified(SystemTime::now() + Duration::from_secs(10))
+            .expect("bump mtime +10s");
+    }
+
+    {
+        let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("start 2");
+        assert_eq!(mirror.sync_now().expect("sync_now after mtime bump"), 0);
+        mirror.stop();
+    }
+
+    let proj_after = projects_repo::get_project_summary(&conn, &proj.id).expect("proj after");
+    let tasks_after = tasks_repo::list_tasks_for_project(&conn, &proj.id).expect("tasks after");
+    assert_eq!(
+        proj_after.updated_at, proj_before.updated_at,
+        "Bumping mtime with unchanged bytes must not trigger DB re-import"
+    );
+    assert_eq!(tasks_after[0].id, t1.id);
+    assert_eq!(tasks_after[0].updated_at, tasks_before[0].updated_at);
+    assert_eq!(tasks_after[0].sort_order, tasks_before[0].sort_order);
+    assert_eq!(tasks_after[1].id, t2.id);
+    assert_eq!(tasks_after[1].updated_at, tasks_before[1].updated_at);
+    assert_eq!(tasks_after[1].sort_order, tasks_before[1].sort_order);
+
+    // 3. Offline edits on BOTH sides while mirror is stopped, then restart -> conflict copy + both survive.
+    let disk_before = fs::read_to_string(&file_path).expect("read md");
+    let disk_edited = disk_before.replace("Task Alpha", "Task Alpha (Obsidian offline)")
+        + "- [ ] Task Offline Obsidian\n";
+    fs::write(&file_path, disk_edited.as_bytes()).expect("write offline obsidian edit");
+
+    let t_db_offline = tasks_repo::create_task(&mut conn, &proj.id, "Task Offline SQLite")
+        .expect("create offline db task");
+
+    {
+        let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("start 3");
+        assert_eq!(mirror.sync_now().expect("post-conflict sync_now"), 0);
+        mirror.stop();
+    }
+
+    let final_tasks = tasks_repo::list_tasks_for_project(&conn, &proj.id).expect("final tasks");
+    assert_eq!(final_tasks.len(), 4);
+    assert!(final_tasks
+        .iter()
+        .any(|t| t.id == t1.id && t.title == "Task Alpha (Obsidian offline)"));
+    assert!(final_tasks.iter().any(|t| t.id == t2.id));
+    assert!(final_tasks
+        .iter()
+        .any(|t| t.title == "Task Offline Obsidian"));
+    assert!(final_tasks
+        .iter()
+        .any(|t| t.id == t_db_offline.id && t.title == "Task Offline SQLite"));
+
+    let conflict_stem = file_name.trim_end_matches(".md");
+    let conflict_path = vault_dir.join(format!("{conflict_stem}.conflict.md"));
+    assert!(
+        conflict_path.is_file(),
+        "Offline two-sided conflict must produce <stem>.conflict.md"
+    );
+    let conflict_text = fs::read_to_string(&conflict_path).expect("read conflict copy");
+    assert!(conflict_text.contains("Task Alpha"));
+    assert!(conflict_text.contains("Task Offline SQLite"));
+}
+
+#[test]
+fn at06_and_duplicate_id_guard_through_live_mirror_restart_e2e() {
+    let dir = TempDirGuard::new("at06_and_dup_live_e2e");
+    let data_dir = dir.path().join("data");
+    let vault_dir = dir.path().join("vault");
+    let db_path = data_dir.join(DB_FILENAME);
+
+    let mut conn = init_database(&data_dir).expect("init wal db");
+    let proj =
+        projects_repo::create_project(&mut conn, "Four Task Project", "#10B981").expect("proj");
+    for idx in 1..=4 {
+        tasks_repo::create_task(&mut conn, &proj.id, &format!("Guarded task {idx}")).expect("task");
+    }
+
+    let file_path = vault_dir.join(project_filename(&proj.name, &proj.id));
+
+    {
+        let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("start 1");
+        assert!(file_path.is_file());
+        mirror.stop();
+    }
+
+    // Truncate synced `.md` to frontmatter-only (0 tasks) while mirror is stopped.
+    let truncated = format!(
+        "---\nid: \"{}\"\nname: \"Four Task Project\"\nstatus: active\ncolor: \"#10B981\"\nsort_order: 0\ncontext_note: \"\"\n---\n\n# Four Task Project\n",
+        proj.id
+    );
+    fs::write(&file_path, truncated.as_bytes()).expect("truncate file");
+
+    // Restart mirror -> refuses mass-delete, preserves all 4 DB tasks, does not overwrite disk.
+    {
+        let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("start 2");
+        assert_eq!(
+            tasks_repo::list_tasks_for_project(&conn, &proj.id)
+                .expect("list tasks")
+                .len(),
+            4
+        );
+        assert_eq!(
+            fs::read_to_string(&file_path).expect("read truncated file"),
+            truncated
+        );
+        mirror.stop();
+    }
 }
