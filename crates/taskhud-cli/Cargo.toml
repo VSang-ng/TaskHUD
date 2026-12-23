@@ -1,6 +1,6 @@
 [package]
 name = "taskhud-cli"
-version = "1.4.0"
+version = "1.4.1"
 description = "Lightweight companion CLI ('hud') for TaskHUD sharing SQLite WAL storage via taskhud-core"
 authors = ["TaskHUD"]
 edition = "2021"

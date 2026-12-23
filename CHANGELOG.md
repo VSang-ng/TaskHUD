@@ -4,6 +4,38 @@ All notable changes to **TaskHUD** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-23
+
+Data safety, sync reliability, and CI/release hardening patch release.
+
+### Fixed
+
+- **3-Way Obsidian Vault Reconcile (`obsidian_sync_state`, SQLite Schema v3):**
+  - Replaced mtime-driven full re-import with persistent 3-way hash reconciliation in `obsidian_sync_state`, eliminating startup re-import loops and concurrent lost updates across Desktop HUD, `hud` CLI, `taskhud-mcp`, and external Obsidian edits.
+  - Preserves conflicting concurrent edits by writing non-destructive `*.conflict.md` copies instead of silently overwriting, and applies base-diff deletion semantics so tasks intentionally removed in Markdown are deleted cleanly without wiping newly created local tasks.
+- **Non-Destructive Project Deletion Archiving:**
+  - Deleting a project now archives its mirrored Markdown note under `.taskhud-archive/` instead of deleting it in place or allowing the watcher to resurrect it on the next sync pass.
+- **Atomic File Writes, Mass-Delete Guard & Non-UTF-8 Safety:**
+  - Vault `.md` writes now use temp-file + `sync_all` + atomic rename to prevent truncated or corrupted notes on crash.
+  - Added mass-delete protection against accidental empty/truncated imports and safe skipping of non-UTF-8 files in the vault folder.
+- **Duplicate Task ID & Duplicate Vault Note Guards:**
+  - Guarded against cross-project duplicate task IDs and duplicate vault notes targeting the same project ID during import/reconcile.
+- **Lossless Markdown Round-Trip (`⚡` Prefix & `sort_order`):**
+  - Preserved task titles starting with a literal `⚡` during Markdown export/import round-trips and maintained task `sort_order` across sync updates.
+- **Crash-Safe Migrations & Atomic Project Switching:**
+  - Serialized schema migrations inside `IMMEDIATE` transactions with an inside-transaction `PRAGMA user_version` re-read to prevent concurrent multi-process migration races.
+  - Switched pre-migration `.bak` backups to SQLite `VACUUM INTO` for crash-safe, consistent snapshots while in WAL mode.
+  - Made `set_active_project` atomic inside an `IMMEDIATE` transaction.
+- **JSON Import Local Vault Preservation:**
+  - Preserved the existing local `obsidian_vault_dir` setting when importing a JSON backup snapshot so local vault sync configuration is not clobbered.
+
+### Changed
+
+- **Testing, Linting & CI/Release Pipeline:**
+  - Tracked **40** Vitest frontend tests and **3** Rust workspace E2E suites in Git, bringing total automated verification to **40 frontend + 99 Rust workspace tests**.
+  - Added ESLint flat config (`pnpm lint`) with `typescript-eslint` and `react-hooks`.
+  - Upgraded GitHub Actions CI and Release workflows so releases reuse the CI verification gate via `workflow_call` and enforce a tag-vs-version consistency guard across all workspace manifests.
+
 ## [1.4.0] - 2026-12-23
 
 Initial public open-source release of **TaskHUD** — a local-first, always-on-top floating Rust/Tauri v2 HUD for multi-project developers on Windows 10/11.

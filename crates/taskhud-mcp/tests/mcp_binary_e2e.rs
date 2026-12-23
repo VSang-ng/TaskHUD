@@ -131,7 +131,7 @@ fn mcp_binary_full_lifecycle_and_all_six_tools_e2e() {
     let data_dir = TempDirGuard::new("full_lifecycle");
     let mut mcp = LiveMcpSession::spawn(data_dir.path());
 
-    // 1. initialize -> protocolVersion == "2024-11-05" and serverInfo.version == "1.4.0".
+    // 1. initialize -> protocolVersion == "2024-11-05" and serverInfo.version matches CARGO_PKG_VERSION.
     let init_res = mcp.request(&json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -146,7 +146,10 @@ fn mcp_binary_full_lifecycle_and_all_six_tools_e2e() {
     assert_eq!(init_res["id"], 1);
     assert_eq!(init_res["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(init_res["result"]["serverInfo"]["name"], "taskhud-mcp");
-    assert_eq!(init_res["result"]["serverInfo"]["version"], "1.4.0");
+    assert_eq!(
+        init_res["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     assert_eq!(init_res["result"]["capabilities"]["tools"], json!({}));
 
     // 2. notifications/initialized -> emits NO response, immediately followed by 3. ping -> `{}`.

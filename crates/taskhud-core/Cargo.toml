@@ -1,6 +1,6 @@
 [package]
 name = "taskhud-core"
-version = "1.4.0"
+version = "1.4.1"
 description = "Shared SQLite WAL domain core, migrations, and repositories for TaskHUD Desktop, CLI, and MCP Server"
 authors = ["TaskHUD"]
 edition = "2021"
