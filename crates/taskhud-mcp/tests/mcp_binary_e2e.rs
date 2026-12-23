@@ -66,6 +66,14 @@ impl LiveMcpSession {
         }
     }
 
+    fn send_raw_bytes(&mut self, bytes: &[u8]) {
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        stdin
+            .write_all(bytes)
+            .expect("write raw bytes to child stdin");
+        stdin.flush().expect("flush child stdin");
+    }
+
     fn send_raw_line(&mut self, line: &str) {
         let stdin = self.stdin.as_mut().expect("stdin still open");
         writeln!(stdin, "{line}").expect("write JSON-RPC line to child stdin");
@@ -426,6 +434,111 @@ fn mcp_binary_protocol_and_tool_error_handling_e2e() {
     }));
     assert_eq!(ping_res["id"], 6);
     assert_eq!(ping_res["result"], json!({}));
+
+    mcp.finish_expect_clean_exit();
+}
+
+#[test]
+fn mcp_binary_hardening_framing_strict_args_protocol_and_project_scoping_e2e() {
+    let data_dir = TempDirGuard::new("hardening");
+    let mut mcp = LiveMcpSession::spawn(data_dir.path());
+
+    // 1. Protocol version negotiation echoes 2025-03-26 and 2025-06-18.
+    let init_2025_03 = mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26" }
+    }));
+    assert_eq!(init_2025_03["result"]["protocolVersion"], "2025-03-26");
+
+    let init_2025_06 = mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18" }
+    }));
+    assert_eq!(init_2025_06["result"]["protocolVersion"], "2025-06-18");
+
+    // 2. Omitted `id` is silent; explicit `id: null` returns -32600 with `id: null`.
+    mcp.send_json(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }));
+    let null_id_res = mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "method": "ping"
+    }));
+    assert_eq!(null_id_res["id"], Value::Null);
+    assert_eq!(null_id_res["error"]["code"], -32600);
+
+    // 3. Invalid UTF-8 bytes and >1 MiB oversized frame return -32700 without breaking framing.
+    mcp.send_raw_bytes(&[0xff, 0xfe, b'\n']);
+    let utf8_err = mcp.read_response();
+    assert_eq!(utf8_err["id"], Value::Null);
+    assert_eq!(utf8_err["error"]["code"], -32700);
+
+    let mut oversized = Vec::with_capacity(1_048_640);
+    oversized.extend_from_slice(br#"{"jsonrpc":"2.0","id":99,"method":"ping","pad":""#);
+    oversized.resize(oversized.len() + 1_048_576 + 16, b'x');
+    oversized.extend_from_slice(br#""}"#);
+    oversized.push(b'\n');
+    mcp.send_raw_bytes(&oversized);
+    let oversized_err = mcp.read_response();
+    assert_eq!(oversized_err["id"], Value::Null);
+    assert_eq!(oversized_err["error"]["code"], -32700);
+
+    let ping_after = mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "ping"
+    }));
+    assert_eq!(ping_after["id"], 3);
+    assert_eq!(ping_after["result"], json!({}));
+
+    // 4. Unknown tool argument key returns isError: true with clear field diagnostic.
+    let unknown_arg_res = mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "get_next_action",
+            "arguments": { "projectId": "wrong-case" }
+        }
+    }));
+    assert_eq!(unknown_arg_res["id"], 4);
+    assert_eq!(unknown_arg_res["result"]["isError"], true);
+    assert!(unknown_arg_res["result"]["content"][0]["text"]
+        .as_str()
+        .expect("unknown field message")
+        .contains("projectId"));
+
+    // 5. expected_project_id mismatch rejects mutation; valid add_task echoes targetProjectId & projectSource.
+    let mismatch_res = mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "complete_task",
+            "arguments": { "expected_project_id": "nonexistent-project-scope" }
+        }
+    }));
+    assert_eq!(mismatch_res["id"], 5);
+    assert_eq!(mismatch_res["result"]["isError"], true);
+
+    let add_ok_res = mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "add_task",
+            "arguments": { "title": "Scoped task", "pin_as_next": true }
+        }
+    }));
+    let added = parse_tool_payload(&add_ok_res);
+    assert_eq!(added["projectSource"], "active");
+    assert_eq!(added["targetProjectId"], added["project"]["id"]);
 
     mcp.finish_expect_clean_exit();
 }

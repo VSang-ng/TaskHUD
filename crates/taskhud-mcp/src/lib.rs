@@ -5,30 +5,116 @@ pub mod tools;
 
 use std::io::{self, BufRead, Write};
 
+use serde_json::Value;
 use taskhud_core::rusqlite::Connection;
+
+use crate::protocol::JsonRpcResponse;
+
+/// Hard per-frame byte cap (1 MiB) to prevent unbounded memory growth on malformed stdio input.
+pub const MAX_FRAME_BYTES: usize = 1_048_576;
+
+enum FrameRead {
+    Eof,
+    Line,
+    Oversized,
+}
+
+fn read_capped_frame<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<FrameRead> {
+    buf.clear();
+    let mut oversized = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if oversized {
+                return Ok(FrameRead::Oversized);
+            }
+            if buf.is_empty() {
+                return Ok(FrameRead::Eof);
+            }
+            return Ok(FrameRead::Line);
+        }
+
+        if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
+            let take = newline_pos + 1;
+            if !oversized {
+                if buf.len().saturating_add(take) > max_bytes {
+                    oversized = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&available[..take]);
+                }
+            }
+            reader.consume(take);
+            return Ok(if oversized {
+                FrameRead::Oversized
+            } else {
+                FrameRead::Line
+            });
+        }
+
+        let avail_len = available.len();
+        if !oversized {
+            if buf.len().saturating_add(avail_len) > max_bytes {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(avail_len);
+    }
+}
+
+fn write_response<W: Write>(writer: &mut W, response: &JsonRpcResponse) -> io::Result<()> {
+    let encoded = serde_json::to_string(response)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    writeln!(writer, "{encoded}")?;
+    writer.flush()
+}
 
 /// Serves newline-delimited JSON-RPC 2.0 MCP frames from `reader` and writes responses to `writer`.
 ///
-/// Flushes `writer` after every emitted response so MCP clients over stdio never stall.
+/// Caps each incoming frame at [`MAX_FRAME_BYTES`], drains oversized lines so subsequent frames
+/// stay aligned, returns `-32700` on invalid UTF-8 or oversized input, and flushes `writer` after
+/// every emitted response so MCP clients over stdio never stall.
 pub fn serve_stdio<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
     conn: &mut Connection,
 ) -> io::Result<()> {
-    let mut line = String::new();
+    let mut frame_buf = Vec::new();
 
     loop {
-        line.clear();
-        let bytes_read = reader.read_line(&mut line)?;
-        if bytes_read == 0 {
-            break;
-        }
-
-        if let Some(response) = protocol::handle_message(&line, conn) {
-            let encoded = serde_json::to_string(&response)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-            writeln!(writer, "{encoded}")?;
-            writer.flush()?;
+        match read_capped_frame(&mut reader, &mut frame_buf, MAX_FRAME_BYTES)? {
+            FrameRead::Eof => break,
+            FrameRead::Oversized => {
+                let err_resp = JsonRpcResponse::error(
+                    Value::Null,
+                    protocol::ERR_PARSE_ERROR,
+                    format!("Frame exceeds maximum allowed size of {MAX_FRAME_BYTES} bytes"),
+                );
+                write_response(&mut writer, &err_resp)?;
+            }
+            FrameRead::Line => match std::str::from_utf8(&frame_buf) {
+                Ok(line) => {
+                    if let Some(response) = protocol::handle_message(line, conn) {
+                        write_response(&mut writer, &response)?;
+                    }
+                }
+                Err(err) => {
+                    let err_resp = JsonRpcResponse::error(
+                        Value::Null,
+                        protocol::ERR_PARSE_ERROR,
+                        format!("Invalid UTF-8 in frame: {err}"),
+                    );
+                    write_response(&mut writer, &err_resp)?;
+                }
+            },
         }
     }
 
@@ -472,5 +558,329 @@ mod tests {
         .to_string();
         let err_res = run_frames(&mut conn, &[&overlong_desc]);
         assert_eq!(err_res[0]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn mcp_denies_unknown_tool_arg_fields_and_exposes_schema_bounds() {
+        let mut conn = open_in_memory_database().expect("open in-memory db");
+        projects_repo::seed_quickstart_if_empty(&mut conn).expect("seed quickstart");
+
+        // Unknown camelCase field `projectId` must fail cleanly with isError: true.
+        let responses = run_frames(
+            &mut conn,
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_next_action","arguments":{"projectId":"abc"}}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Valid","extraField":true}}}"#,
+                // CallToolParams stays permissive for client `_meta`.
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{},"_meta":{"progressToken":"tok-1"}}}"#,
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#,
+            ],
+        );
+
+        assert_eq!(responses.len(), 4);
+        assert_eq!(responses[0]["result"]["isError"], true);
+        assert!(responses[0]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error text")
+            .contains("projectId"));
+
+        assert_eq!(responses[1]["result"]["isError"], true);
+        assert!(responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error text")
+            .contains("extraField"));
+
+        assert!(responses[2]["result"].get("isError").is_none());
+
+        let tools = responses[3]["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        let add_tool = tools
+            .iter()
+            .find(|t| t["name"] == "add_task")
+            .expect("add_task tool");
+        assert_eq!(
+            add_tool["inputSchema"]["properties"]["title"]["minLength"],
+            1
+        );
+        assert_eq!(
+            add_tool["inputSchema"]["properties"]["title"]["maxLength"],
+            240
+        );
+        assert_eq!(
+            add_tool["inputSchema"]["properties"]["description"]["maxLength"],
+            4000
+        );
+        assert_eq!(
+            add_tool["inputSchema"]["properties"]["project_id"]["minLength"],
+            1
+        );
+
+        let ctx_tool = tools
+            .iter()
+            .find(|t| t["name"] == "update_context")
+            .expect("update_context tool");
+        assert_eq!(
+            ctx_tool["inputSchema"]["properties"]["context_note"]["maxLength"],
+            500
+        );
+    }
+
+    #[test]
+    fn mcp_framing_handles_invalid_utf8_and_oversized_lines_without_losing_alignment() {
+        let mut conn = open_in_memory_database().expect("open in-memory db");
+        projects_repo::seed_quickstart_if_empty(&mut conn).expect("seed quickstart");
+
+        let mut raw_input = Vec::new();
+        // Frame 1: invalid UTF-8 bytes
+        raw_input.extend_from_slice(&[0xff, 0xfe, b'b', b'a', b'd', b'\n']);
+        // Frame 2: valid ping after invalid UTF-8
+        raw_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+        raw_input.push(b'\n');
+        // Frame 3: oversized (> 1 MiB) frame
+        raw_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"method":"ping","pad":""#);
+        raw_input.resize(raw_input.len() + MAX_FRAME_BYTES + 32, b'a');
+        raw_input.extend_from_slice(br#""}"#);
+        raw_input.push(b'\n');
+        // Frame 4: valid ping after oversized line must stay aligned and succeed
+        raw_input.extend_from_slice(br#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#);
+        raw_input.push(b'\n');
+
+        let mut output = Vec::new();
+        serve_stdio(Cursor::new(raw_input), &mut output, &mut conn)
+            .expect("serve_stdio should survive framing errors");
+
+        let stdout = String::from_utf8(output).expect("valid UTF-8 stdout");
+        let responses: Vec<Value> = stdout
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("valid JSON line"))
+            .collect();
+
+        assert_eq!(responses.len(), 4);
+        assert_eq!(responses[0]["id"], Value::Null);
+        assert_eq!(responses[0]["error"]["code"], protocol::ERR_PARSE_ERROR);
+
+        assert_eq!(responses[1]["id"], 1);
+        assert_eq!(responses[1]["result"], json!({}));
+
+        assert_eq!(responses[2]["id"], Value::Null);
+        assert_eq!(responses[2]["error"]["code"], protocol::ERR_PARSE_ERROR);
+
+        assert_eq!(responses[3]["id"], 3);
+        assert_eq!(responses[3]["result"], json!({}));
+    }
+
+    #[test]
+    fn mcp_protocol_version_negotiation_and_id_validation() {
+        let mut conn = open_in_memory_database().expect("open in-memory db");
+
+        let responses = run_frames(
+            &mut conn,
+            &[
+                // Supported 2025-03-26 echoed back
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+                // Supported 2025-06-18 echoed back
+                r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+                // Unsupported future version falls back to 2024-11-05
+                r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#,
+                // Omitted id (notification) -> silent, no response
+                r#"{"jsonrpc":"2.0","method":"ping"}"#,
+                // Explicit id: null -> -32600 with id: null
+                r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+                // Invalid id type (bool) -> -32600 with id: null
+                r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            ],
+        );
+
+        assert_eq!(responses.len(), 5);
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(responses[0]["result"]["protocolVersion"], "2025-03-26");
+
+        assert_eq!(responses[1]["id"], 2);
+        assert_eq!(responses[1]["result"]["protocolVersion"], "2025-06-18");
+
+        assert_eq!(responses[2]["id"], 3);
+        assert_eq!(responses[2]["result"]["protocolVersion"], "2024-11-05");
+
+        assert_eq!(responses[3]["id"], Value::Null);
+        assert_eq!(responses[3]["error"]["code"], protocol::ERR_INVALID_REQUEST);
+
+        assert_eq!(responses[4]["id"], Value::Null);
+        assert_eq!(responses[4]["error"]["code"], protocol::ERR_INVALID_REQUEST);
+    }
+
+    #[test]
+    fn mcp_project_scoping_guards_writes_and_echoes_target_project_source() {
+        let mut conn = open_in_memory_database().expect("open in-memory db");
+        let p1 = projects_repo::create_project(&mut conn, "Alpha", "#F59E0B").expect("create p1");
+        let p2 = projects_repo::create_project(&mut conn, "Beta", "#38BDF8").expect("create p2");
+        let t1 =
+            taskhud_core::db::tasks_repo::create_task(&mut conn, &p1.id, "Alpha task").expect("t1");
+        let t2 =
+            taskhud_core::db::tasks_repo::create_task(&mut conn, &p2.id, "Beta task").expect("t2");
+
+        // Simulate unset active_project_id (e.g. fresh import or cleared setting):
+        // - Read (`get_next_action`) still falls back to first project.
+        // - Writes (`add_task`, `update_context`, `complete_task`) fail safely with isError: true!
+        conn.execute(
+            "DELETE FROM app_settings WHERE key = 'active_project_id'",
+            [],
+        )
+        .expect("clear active_project_id");
+
+        let unset_res = run_frames(
+            &mut conn,
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_next_action","arguments":{}}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Should fail"}}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"update_context","arguments":{"context_note":"Should fail"}}}"#,
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"complete_task","arguments":{}}}"#,
+            ],
+        );
+        assert!(unset_res[0]["result"].get("isError").is_none());
+        assert_eq!(unset_res[1]["result"]["isError"], true);
+        assert_eq!(unset_res[2]["result"]["isError"], true);
+        assert_eq!(unset_res[3]["result"]["isError"], true);
+
+        // Also simulate a dangling active_project_id pointing to a deleted project.
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('active_project_id', 'deleted-proj-id', 0)",
+            [],
+        )
+        .expect("set dangling active_project_id");
+        let dangling_res = run_frames(
+            &mut conn,
+            &[
+                r#"{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"get_next_action","arguments":{}}}"#,
+                r#"{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Blocked by dangling"}}}"#,
+            ],
+        );
+        assert!(dangling_res[0]["result"].get("isError").is_none());
+        assert_eq!(dangling_res[1]["result"]["isError"], true);
+
+        // Set p1 as active project.
+        projects_repo::set_active_project(&mut conn, &p1.id).expect("set active p1");
+
+        // Explicit `project_id` on complete_task completes p2's Next Action without touching p1.
+        let complete_p2_next = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "complete_task",
+                "arguments": {
+                    "project_id": p2.id
+                }
+            }
+        })
+        .to_string();
+
+        // Cross-project mismatch: t1 belongs to p1, requesting project_id = p2 must fail.
+        let wrong_project_id = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "complete_task",
+                "arguments": {
+                    "task_id": t1.id,
+                    "project_id": p2.id
+                }
+            }
+        })
+        .to_string();
+
+        // expected_project_id mismatch on add_task, update_task, update_context must fail without mutating.
+        let mismatch_add = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "add_task",
+                "arguments": {
+                    "title": "Blocked",
+                    "expected_project_id": p2.id
+                }
+            }
+        })
+        .to_string();
+
+        let mismatch_update = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "update_task",
+                "arguments": {
+                    "task_id": t1.id,
+                    "title": "Blocked edit",
+                    "expected_project_id": p2.id
+                }
+            }
+        })
+        .to_string();
+
+        let mismatch_ctx = json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "update_context",
+                "arguments": {
+                    "context_note": "Blocked ctx",
+                    "expected_project_id": p2.id
+                }
+            }
+        })
+        .to_string();
+
+        // Valid active-project write echoes targetProjectId & projectSource: "active".
+        let ok_active_add = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "add_task",
+                "arguments": {
+                    "title": "Active scoped",
+                    "expected_project_id": p1.id
+                }
+            }
+        })
+        .to_string();
+
+        let scoped_res = run_frames(
+            &mut conn,
+            &[
+                &complete_p2_next,
+                &wrong_project_id,
+                &mismatch_add,
+                &mismatch_update,
+                &mismatch_ctx,
+                &ok_active_add,
+            ],
+        );
+
+        let completed_p2 = parse_tool_payload(&scoped_res[0]);
+        assert_eq!(completed_p2["completedTaskId"], t2.id);
+        assert_eq!(completed_p2["targetProjectId"], p2.id);
+        assert_eq!(completed_p2["projectSource"], "explicit");
+
+        assert_eq!(scoped_res[1]["result"]["isError"], true);
+        assert_eq!(scoped_res[2]["result"]["isError"], true);
+        assert_eq!(scoped_res[3]["result"]["isError"], true);
+        assert_eq!(scoped_res[4]["result"]["isError"], true);
+
+        let added_active = parse_tool_payload(&scoped_res[5]);
+        assert_eq!(added_active["targetProjectId"], p1.id);
+        assert_eq!(added_active["projectSource"], "active");
+
+        // Verify t1 was NOT mutated by blocked update_task.
+        let t1_reloaded = taskhud_core::db::tasks_repo::get_task_by_id(&conn, &t1.id)
+            .expect("query t1")
+            .expect("t1 exists");
+        assert_eq!(t1_reloaded.title, "Alpha task");
+        assert!(!t1_reloaded.is_done);
     }
 }
