@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use taskhud_core::sync::ObsidianMirror;
@@ -39,6 +40,26 @@ pub fn stop_and_drop_obsidian_mirror(previous: Option<Arc<ObsidianMirror>>) {
     if let Some(prev) = previous {
         prev.stop();
         drop(prev);
+    }
+}
+
+/// Signals an active `ObsidianMirror` to stop and waits at most `timeout` for its worker thread
+/// to finish joining so application shutdown remains both clean and strictly bounded.
+pub fn stop_obsidian_mirror_bounded(previous: Option<Arc<ObsidianMirror>>, timeout: Duration) {
+    let Some(prev) = previous else {
+        return;
+    };
+    prev.stop();
+    let (tx, rx) = mpsc::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name("taskhud-mirror-stop".to_string())
+        .spawn(move || {
+            drop(prev);
+            let _ = tx.send(());
+        });
+
+    if spawn_res.is_ok() {
+        let _ = rx.recv_timeout(timeout);
     }
 }
 
@@ -125,6 +146,7 @@ pub struct AppState {
     pub registered_shortcuts: Arc<Mutex<[Option<Shortcut>; 3]>>,
     pub obsidian_mirror: Arc<Mutex<Option<Arc<ObsidianMirror>>>>,
     pub obsidian_generation: Arc<AtomicU64>,
+    pub quit_in_progress: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -144,6 +166,7 @@ impl AppState {
             registered_shortcuts: Arc::new(Mutex::new([None, None, None])),
             obsidian_mirror: Arc::new(Mutex::new(None)),
             obsidian_generation: Arc::new(AtomicU64::new(0)),
+            quit_in_progress: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -202,6 +225,19 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = snapshot;
+    }
+
+    /// Atomically transitions `quit_in_progress` from `false` -> `true`.
+    /// Returns `true` for the first caller (which owns emitting flush + spawning the watchdog)
+    /// and `false` for duplicate Quit requests.
+    pub fn try_begin_quit(&self) -> bool {
+        self.quit_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn mark_quit_in_progress(&self) {
+        self.quit_in_progress.store(true, Ordering::SeqCst);
     }
 
     pub fn is_ghost_mode(&self) -> bool {
@@ -364,6 +400,14 @@ mod tests {
 
         state.set_hud_mode_cache(HudMode::Expanded);
         assert_eq!(state.get_hud_mode_cache(), HudMode::Expanded);
+    }
+
+    #[test]
+    fn quit_in_progress_is_idempotent() {
+        let state = AppState::new(open_test_db(), PathBuf::from("."));
+        assert!(state.try_begin_quit());
+        assert!(!state.try_begin_quit());
+        assert!(!state.try_begin_quit());
     }
 
     #[test]

@@ -65,7 +65,7 @@ pub fn spawn_db_watcher(app: AppHandle) {
         });
 
     if let Err(err) = spawn_result {
-        eprintln!("TaskHUD failed to spawn DB watcher thread: {err}");
+        log::error!("TaskHUD failed to spawn DB watcher thread: {err}");
     }
 }
 

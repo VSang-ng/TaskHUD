@@ -422,6 +422,10 @@ pub fn init_window_from_settings(app: &AppHandle, settings: &HudSettingsDto) -> 
         .set_always_on_top(settings.always_on_top)
         .map_tauri_err()?;
     let _ = window.set_skip_taskbar(!settings.show_in_taskbar);
+
+    // Reveal the initially-hidden window only after safe physical positioning and sizing
+    // complete so startup never flashes at the wrong monitor/DPI or steals focus.
+    show_window_no_activate(&window)?;
     Ok(())
 }
 
