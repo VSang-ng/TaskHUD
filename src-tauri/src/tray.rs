@@ -265,7 +265,7 @@ fn handle_tray_menu_event(app: &AppHandle, menu_id: &str) {
             }
         }
         MENU_QUIT => {
-            app.exit(0);
+            crate::request_quit_with_flush(app);
         }
         _ => {}
     }

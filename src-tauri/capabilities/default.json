@@ -5,18 +5,6 @@
   "windows": ["hud"],
   "permissions": [
     "core:default",
-    "core:event:default",
-    "core:window:allow-start-dragging",
-    "core:window:allow-set-size",
-    "core:window:allow-set-position",
-    "core:window:allow-outer-position",
-    "core:window:allow-inner-size",
-    "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
-    "core:window:allow-set-always-on-top",
-    "core:window:allow-is-visible",
-    "core:window:allow-is-focused",
-    "global-shortcut:default"
+    "core:window:allow-start-dragging"
   ]
 }

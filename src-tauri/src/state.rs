@@ -1,17 +1,134 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use taskhud_core::sync::ObsidianMirror;
 use tauri::menu::CheckMenuItem;
 use tauri::Wry;
+use tauri_plugin_global_shortcut::Shortcut;
 
 use crate::error::{AppError, AppResult};
 use crate::models::dto::{
-    ObsidianSyncStatusDto, HUD_EXPANDED_DEFAULT_HEIGHT, HUD_EXPANDED_MAX_HEIGHT,
+    HudMode, ObsidianSyncStatusDto, HUD_EXPANDED_DEFAULT_HEIGHT, HUD_EXPANDED_MAX_HEIGHT,
     HUD_EXPANDED_MIN_HEIGHT,
 };
+
+const HUD_MODE_PILL: u8 = 0;
+const HUD_MODE_EXPANDED: u8 = 1;
+
+fn encode_hud_mode(mode: HudMode) -> u8 {
+    match mode {
+        HudMode::Pill => HUD_MODE_PILL,
+        HudMode::Expanded => HUD_MODE_EXPANDED,
+    }
+}
+
+fn decode_hud_mode(raw: u8) -> HudMode {
+    if raw == HUD_MODE_PILL {
+        HudMode::Pill
+    } else {
+        HudMode::Expanded
+    }
+}
+
+/// Signals an active `ObsidianMirror` to stop and drops it. Callers MUST invoke this outside
+/// any `AppState` mutex and off the Tauri UI thread (e.g. inside `spawn_blocking`) because
+/// `ObsidianMirror::drop` joins its background watcher thread.
+pub fn stop_and_drop_obsidian_mirror(previous: Option<Arc<ObsidianMirror>>) {
+    if let Some(prev) = previous {
+        prev.stop();
+        drop(prev);
+    }
+}
+
+/// Signals an active `ObsidianMirror` to stop and waits at most `timeout` for its worker thread
+/// to finish joining so application shutdown remains both clean and strictly bounded.
+pub fn stop_obsidian_mirror_bounded(previous: Option<Arc<ObsidianMirror>>, timeout: Duration) {
+    let Some(prev) = previous else {
+        return;
+    };
+    prev.stop();
+    let (tx, rx) = mpsc::channel();
+    let spawn_res = std::thread::Builder::new()
+        .name("taskhud-mirror-stop".to_string())
+        .spawn(move || {
+            drop(prev);
+            let _ = tx.send(());
+        });
+
+    if spawn_res.is_ok() {
+        let _ = rx.recv_timeout(timeout);
+    }
+}
+
+/// Cloneable `'static` handles extracted from `AppState` for `spawn_blocking` sync tasks.
+#[derive(Clone)]
+pub struct SyncHandles {
+    pub db: Arc<Mutex<Connection>>,
+    pub data_dir: PathBuf,
+    pub obsidian_mirror: Arc<Mutex<Option<Arc<ObsidianMirror>>>>,
+    pub obsidian_generation: Arc<AtomicU64>,
+}
+
+impl SyncHandles {
+    pub fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> AppResult<T>) -> AppResult<T> {
+        let mut conn = self
+            .db
+            .lock()
+            .map_err(|_| AppError::DbError("Database connection mutex poisoned".to_string()))?;
+        f(&mut conn)
+    }
+
+    /// Clones the active `Arc<ObsidianMirror>` handle and releases the state mutex immediately.
+    pub fn clone_obsidian_mirror(&self) -> Option<Arc<ObsidianMirror>> {
+        self.obsidian_mirror
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Atomically bumps the mirror generation counter and swaps the active mirror handle,
+    /// returning the previous handle so the caller can stop/drop it outside the mutex.
+    pub fn swap_obsidian_mirror(
+        &self,
+        next: Option<Arc<ObsidianMirror>>,
+    ) -> Option<Arc<ObsidianMirror>> {
+        let mut guard = self
+            .obsidian_mirror
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.obsidian_generation.fetch_add(1, Ordering::SeqCst);
+        std::mem::replace(&mut *guard, next)
+    }
+
+    /// Returns a snapshot of the active Obsidian mirror status without holding the state mutex
+    /// during any mirror query.
+    pub fn get_obsidian_status(&self) -> ObsidianSyncStatusDto {
+        match self.clone_obsidian_mirror() {
+            Some(mirror) => mirror.status(),
+            None => ObsidianSyncStatusDto {
+                enabled: false,
+                vault_dir: None,
+                last_synced_at: None,
+                synced_files: 0,
+            },
+        }
+    }
+
+    /// Triggers an immediate synchronization pass on the active mirror after releasing the
+    /// `obsidian_mirror` state mutex so concurrent status checks never block on it.
+    pub fn trigger_obsidian_sync_now(&self) -> AppResult<ObsidianSyncStatusDto> {
+        let Some(mirror) = self.clone_obsidian_mirror() else {
+            return Err(AppError::ValidationError(
+                "Obsidian Mirror is not enabled. Select a Vault folder first.".to_string(),
+            ));
+        };
+        mirror.sync_now()?;
+        Ok(mirror.status())
+    }
+}
 
 /// Shared backend application state managed by Tauri.
 pub struct AppState {
@@ -20,12 +137,16 @@ pub struct AppState {
     pub warnings: Arc<Mutex<Vec<String>>>,
     pub data_dir: PathBuf,
     pub last_expanded_height: Arc<Mutex<f64>>,
+    pub hud_mode: Arc<AtomicU8>,
     pub ghost_mode: Arc<AtomicBool>,
     pub ghost_suspended_for_switcher: Arc<AtomicBool>,
     pub tray_always_on_top_item: Arc<Mutex<Option<CheckMenuItem<Wry>>>>,
     pub tray_ghost_item: Arc<Mutex<Option<CheckMenuItem<Wry>>>>,
     pub tray_autostart_item: Arc<Mutex<Option<CheckMenuItem<Wry>>>>,
-    pub obsidian_mirror: Arc<Mutex<Option<ObsidianMirror>>>,
+    pub registered_shortcuts: Arc<Mutex<[Option<Shortcut>; 3]>>,
+    pub obsidian_mirror: Arc<Mutex<Option<Arc<ObsidianMirror>>>>,
+    pub obsidian_generation: Arc<AtomicU64>,
+    pub quit_in_progress: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -36,12 +157,25 @@ impl AppState {
             warnings: Arc::new(Mutex::new(Vec::new())),
             data_dir,
             last_expanded_height: Arc::new(Mutex::new(HUD_EXPANDED_DEFAULT_HEIGHT)),
+            hud_mode: Arc::new(AtomicU8::new(HUD_MODE_EXPANDED)),
             ghost_mode: Arc::new(AtomicBool::new(false)),
             ghost_suspended_for_switcher: Arc::new(AtomicBool::new(false)),
             tray_always_on_top_item: Arc::new(Mutex::new(None)),
             tray_ghost_item: Arc::new(Mutex::new(None)),
             tray_autostart_item: Arc::new(Mutex::new(None)),
+            registered_shortcuts: Arc::new(Mutex::new([None, None, None])),
             obsidian_mirror: Arc::new(Mutex::new(None)),
+            obsidian_generation: Arc::new(AtomicU64::new(0)),
+            quit_in_progress: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn sync_handles(&self) -> SyncHandles {
+        SyncHandles {
+            db: Arc::clone(&self.db),
+            data_dir: self.data_dir.clone(),
+            obsidian_mirror: Arc::clone(&self.obsidian_mirror),
+            obsidian_generation: Arc::clone(&self.obsidian_generation),
         }
     }
 
@@ -68,6 +202,42 @@ impl AppState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    pub fn get_hud_mode_cache(&self) -> HudMode {
+        decode_hud_mode(self.hud_mode.load(Ordering::SeqCst))
+    }
+
+    pub fn set_hud_mode_cache(&self, mode: HudMode) {
+        self.hud_mode.store(encode_hud_mode(mode), Ordering::SeqCst);
+    }
+
+    pub fn get_registered_shortcuts(&self) -> [Option<Shortcut>; 3] {
+        *self
+            .registered_shortcuts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn set_registered_shortcuts(&self, snapshot: [Option<Shortcut>; 3]) {
+        let mut guard = self
+            .registered_shortcuts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = snapshot;
+    }
+
+    /// Atomically transitions `quit_in_progress` from `false` -> `true`.
+    /// Returns `true` for the first caller (which owns emitting flush + spawning the watchdog)
+    /// and `false` for duplicate Quit requests.
+    pub fn try_begin_quit(&self) -> bool {
+        self.quit_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn mark_quit_in_progress(&self) {
+        self.quit_in_progress.store(true, Ordering::SeqCst);
     }
 
     pub fn is_ghost_mode(&self) -> bool {
@@ -133,59 +303,59 @@ impl AppState {
         f(&mut conn)
     }
 
+    pub fn current_obsidian_generation(&self) -> u64 {
+        self.obsidian_generation.load(Ordering::SeqCst)
+    }
+
+    /// Swaps the active mirror handle out of `AppState` and returns any previous handle so the
+    /// caller can stop/drop it off the UI thread.
+    pub fn swap_obsidian_mirror(
+        &self,
+        next: Option<Arc<ObsidianMirror>>,
+    ) -> Option<Arc<ObsidianMirror>> {
+        self.sync_handles().swap_obsidian_mirror(next)
+    }
+
+    /// Removes and returns the active mirror (if any), bumping the generation counter so any
+    /// in-flight startup task will not re-attach a stale mirror.
+    pub fn take_obsidian_mirror(&self) -> Option<Arc<ObsidianMirror>> {
+        self.swap_obsidian_mirror(None)
+    }
+
+    /// Attaches a background-initialized mirror ONLY if the generation counter still equals
+    /// `expected_gen`. Returns `Err(mirror)` if a newer vault change already superseded it.
+    pub fn install_obsidian_mirror_if_generation(
+        &self,
+        expected_gen: u64,
+        mirror: Arc<ObsidianMirror>,
+    ) -> Result<Option<Arc<ObsidianMirror>>, Arc<ObsidianMirror>> {
+        let mut guard = self
+            .obsidian_mirror
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.obsidian_generation.load(Ordering::SeqCst) != expected_gen {
+            return Err(mirror);
+        }
+        self.obsidian_generation.fetch_add(1, Ordering::SeqCst);
+        Ok(guard.replace(mirror))
+    }
+
     /// Replaces the active Obsidian mirror, stopping and dropping any previous mirror
-    /// outside the mutex lock before storing the new instance.
+    /// outside the mutex lock.
     pub fn set_obsidian_mirror(&self, mirror: Option<ObsidianMirror>) {
-        let previous = {
-            let mut guard = self
-                .obsidian_mirror
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.take()
-        };
-        if let Some(prev) = previous {
-            prev.stop();
-            drop(prev);
-        }
-        if let Some(next) = mirror {
-            let mut guard = self
-                .obsidian_mirror
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = Some(next);
-        }
+        let previous = self.swap_obsidian_mirror(mirror.map(Arc::new));
+        stop_and_drop_obsidian_mirror(previous);
     }
 
     /// Returns a snapshot of the active Obsidian mirror status, or a disabled status if unset.
     pub fn get_obsidian_status(&self) -> ObsidianSyncStatusDto {
-        let guard = self
-            .obsidian_mirror
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.as_ref() {
-            Some(mirror) => mirror.status(),
-            None => ObsidianSyncStatusDto {
-                enabled: false,
-                vault_dir: None,
-                last_synced_at: None,
-                synced_files: 0,
-            },
-        }
+        self.sync_handles().get_obsidian_status()
     }
 
-    /// Triggers an immediate DB -> Vault synchronization pass on the active mirror.
+    /// Triggers an immediate synchronization pass on the active mirror without holding the
+    /// `AppState.obsidian_mirror` mutex during sync I/O.
     pub fn trigger_obsidian_sync_now(&self) -> AppResult<ObsidianSyncStatusDto> {
-        let guard = self
-            .obsidian_mirror
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(mirror) = guard.as_ref() else {
-            return Err(AppError::ValidationError(
-                "Obsidian Mirror is not enabled. Select a Vault folder first.".to_string(),
-            ));
-        };
-        mirror.sync_now()?;
-        Ok(mirror.status())
+        self.sync_handles().trigger_obsidian_sync_now()
     }
 }
 
@@ -218,6 +388,26 @@ mod tests {
         state.set_ghost_suspended(true);
         state.set_ghost_suspended(false);
         assert!(!state.take_ghost_suspended());
+    }
+
+    #[test]
+    fn hud_mode_cache_defaults_expanded_and_updates_atomically() {
+        let state = AppState::new(open_test_db(), PathBuf::from("."));
+        assert_eq!(state.get_hud_mode_cache(), HudMode::Expanded);
+
+        state.set_hud_mode_cache(HudMode::Pill);
+        assert_eq!(state.get_hud_mode_cache(), HudMode::Pill);
+
+        state.set_hud_mode_cache(HudMode::Expanded);
+        assert_eq!(state.get_hud_mode_cache(), HudMode::Expanded);
+    }
+
+    #[test]
+    fn quit_in_progress_is_idempotent() {
+        let state = AppState::new(open_test_db(), PathBuf::from("."));
+        assert!(state.try_begin_quit());
+        assert!(!state.try_begin_quit());
+        assert!(!state.try_begin_quit());
     }
 
     #[test]
@@ -281,6 +471,87 @@ mod tests {
             let stopped = state.get_obsidian_status();
             assert!(!stopped.enabled);
             assert_eq!(stopped.vault_dir, None);
+        }
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn obsidian_status_and_generation_guard_never_block_on_state_mutex() {
+        use std::sync::Barrier;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base_dir = std::env::temp_dir().join(format!(
+            "taskhud_state_concurrent_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        let data_dir = base_dir.join("data");
+        let vault_a = base_dir.join("vault_a");
+        let vault_b = base_dir.join("vault_b");
+
+        {
+            let conn = crate::db::init_database(&data_dir).expect("init test db");
+            let state = AppState::new(conn, data_dir.clone());
+            let db_path = data_dir.join(crate::db::DB_FILENAME);
+
+            let startup_gen = state.current_obsidian_generation();
+            let mirror_a =
+                ObsidianMirror::start(vault_a.clone(), db_path.clone()).expect("start mirror A");
+            assert!(state
+                .install_obsidian_mirror_if_generation(startup_gen, Arc::new(mirror_a))
+                .is_ok());
+
+            // A stale startup task carrying the old generation must NOT overwrite the active mirror.
+            let mirror_b =
+                ObsidianMirror::start(vault_b.clone(), db_path).expect("start stale mirror B");
+            let stale_res =
+                state.install_obsidian_mirror_if_generation(startup_gen, Arc::new(mirror_b));
+            match stale_res {
+                Err(rejected) => stop_and_drop_obsidian_mirror(Some(rejected)),
+                Ok(_) => panic!("Expected stale generation install to be rejected"),
+            }
+            assert_eq!(
+                state.get_obsidian_status().vault_dir.as_deref(),
+                Some(vault_a.to_string_lossy().as_ref())
+            );
+
+            // Concurrent sync_now + get_obsidian_status threads must complete cleanly without
+            // holding the AppState.obsidian_mirror mutex across sync I/O.
+            let handles_sync = state.sync_handles();
+            let handles_status = state.sync_handles();
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let b2 = Arc::clone(&barrier);
+
+            let t_sync = std::thread::spawn(move || {
+                b1.wait();
+                for _ in 0..5 {
+                    let s = handles_sync
+                        .trigger_obsidian_sync_now()
+                        .expect("concurrent sync_now");
+                    assert!(s.enabled);
+                }
+            });
+
+            let t_status = std::thread::spawn(move || {
+                b2.wait();
+                for _ in 0..10 {
+                    // The state mutex should remain immediately available (not held across sync).
+                    let s = handles_status.get_obsidian_status();
+                    assert!(s.enabled);
+                }
+            });
+
+            t_sync.join().expect("sync thread joined");
+            t_status.join().expect("status thread joined");
+
+            let prev = state.take_obsidian_mirror();
+            stop_and_drop_obsidian_mirror(prev);
         }
 
         let _ = std::fs::remove_dir_all(&base_dir);

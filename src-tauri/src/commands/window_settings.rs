@@ -127,7 +127,16 @@ pub fn app_open_data_dir(state: State<'_, AppState>) -> AppResult<()> {
 }
 
 #[tauri::command]
-pub fn app_quit(app: AppHandle) -> AppResult<()> {
+pub async fn app_quit(app: AppHandle, state: State<'_, AppState>) -> AppResult<()> {
+    state.mark_quit_in_progress();
+    let mirror = state.take_obsidian_mirror();
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        crate::state::stop_obsidian_mirror_bounded(
+            mirror,
+            std::time::Duration::from_millis(crate::MIRROR_SHUTDOWN_BOUND_MS),
+        );
+    })
+    .await;
     app.exit(0);
     Ok(())
 }
