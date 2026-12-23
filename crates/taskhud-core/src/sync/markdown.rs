@@ -13,10 +13,10 @@
 //!
 //! # <name>
 //!
-//! - [ ] ⚡ <pinned task title> <!-- taskhud:id=<uuid>,pinned=true -->
+//! - [ ] ⚡ <pinned task title> <!-- taskhud:id=<uuid>,pinned=true,order=100 -->
 //!   > Optional multiline task description
-//! - [ ] <open task title> <!-- taskhud:id=<uuid> -->
-//! - [x] <done task title> <!-- taskhud:id=<uuid> -->
+//! - [ ] <open task title> <!-- taskhud:id=<uuid>,order=200 -->
+//! - [x] <done task title> <!-- taskhud:id=<uuid>,order=0 -->
 //! ```
 
 use std::cmp::Ordering;
@@ -330,15 +330,18 @@ pub fn serialize_project_markdown(project: &ProjectSummaryDto, tasks: &[TaskDto]
             let safe_id = sanitize_single_line(&task.id);
             if task.is_done {
                 out.push_str(&format!(
-                    "- [x] {safe_title} <!-- taskhud:id={safe_id} -->\n"
+                    "- [x] {safe_title} <!-- taskhud:id={safe_id},order={} -->\n",
+                    task.sort_order
                 ));
             } else if task.is_pinned_next {
                 out.push_str(&format!(
-                    "- [ ] {PIN_MARKER} {safe_title} <!-- taskhud:id={safe_id},pinned=true -->\n"
+                    "- [ ] {PIN_MARKER} {safe_title} <!-- taskhud:id={safe_id},pinned=true,order={} -->\n",
+                    task.sort_order
                 ));
             } else {
                 out.push_str(&format!(
-                    "- [ ] {safe_title} <!-- taskhud:id={safe_id} -->\n"
+                    "- [ ] {safe_title} <!-- taskhud:id={safe_id},order={} -->\n",
+                    task.sort_order
                 ));
             }
             if !task.description.is_empty() {
@@ -464,7 +467,7 @@ struct RawParsedTask {
     title: String,
     description_lines: Vec<String>,
     is_done: bool,
-    has_bolt: bool,
+    human_pinned_shorthand: bool,
     meta_pinned: bool,
     explicit_sort_order: Option<i64>,
 }
@@ -494,23 +497,38 @@ fn parse_checklist_tasks(body: &str) -> AppResult<Vec<ParsedMarkdownTask>> {
     for line in body.lines() {
         if let Some((is_done, remainder)) = parse_checklist_prefix(line) {
             let (text_part, meta) = split_taskhud_comment(remainder);
-
-            // Detect and strip leading `⚡` marker (even if user checked off a previously pinned task).
             let trimmed_text = text_part.trim();
-            let (has_bolt, without_bolt) =
-                if let Some(after_bolt) = trimmed_text.strip_prefix(PIN_MARKER) {
-                    (true, after_bolt.trim())
+
+            // When TaskHUD metadata (`meta.id`) is present, trust ONLY `meta.pinned` for pin
+            // state. Only strip ONE leading `⚡` (plus optional single separator space) when
+            // `meta.pinned == true` to undo TaskHUD's own serialized pin marker, so literal
+            // leading `⚡` in unpinned, done, or pinned task titles round-trips losslessly.
+            // When `meta.id` is absent (human-added task in Obsidian), keep `- [ ] ⚡ Title`
+            // shorthand to mark the new task pinned.
+            let (human_pinned_shorthand, parsed_title_text) = if meta.id.is_some() {
+                if meta.pinned {
+                    if let Some(after_bolt) = trimmed_text.strip_prefix(PIN_MARKER) {
+                        let stripped = after_bolt.strip_prefix(' ').unwrap_or(after_bolt).trim();
+                        (false, stripped)
+                    } else {
+                        (false, trimmed_text)
+                    }
                 } else {
                     (false, trimmed_text)
-                };
+                }
+            } else if let Some(after_bolt) = trimmed_text.strip_prefix(PIN_MARKER) {
+                (true, after_bolt.trim())
+            } else {
+                (false, trimmed_text)
+            };
 
             // Skip empty placeholder checklist lines (e.g. `- [ ] ` while typing in Obsidian).
-            if without_bolt.is_empty() {
+            if parsed_title_text.is_empty() {
                 collecting_desc_for_last = false;
                 continue;
             }
 
-            let validated_title = tasks_repo::validate_task_title(without_bolt)?;
+            let validated_title = tasks_repo::validate_task_title(parsed_title_text)?;
 
             let task_id = match meta.id {
                 Some(candidate) if !candidate.is_empty() && !seen_ids.contains(&candidate) => {
@@ -525,7 +543,7 @@ fn parse_checklist_tasks(body: &str) -> AppResult<Vec<ParsedMarkdownTask>> {
                 title: validated_title,
                 description_lines: Vec::new(),
                 is_done,
-                has_bolt,
+                human_pinned_shorthand,
                 meta_pinned: meta.pinned,
                 explicit_sort_order: meta.sort_order,
             });
@@ -545,35 +563,40 @@ fn parse_checklist_tasks(body: &str) -> AppResult<Vec<ParsedMarkdownTask>> {
     }
 
     // Enforce invariant: at most 1 open task is pinned as Next Action.
-    // Priority: if the user newly added `⚡` to a task without `pinned=true` metadata,
-    // prefer that newly human-pinned open task; otherwise take the first open task marked pinned.
+    // Priority: if the user newly added a human shorthand `⚡` task in Obsidian (no TaskHUD id),
+    // prefer that newly human-pinned open task; otherwise take the first open task with `pinned=true`.
     let chosen_pinned_idx = raw_tasks
         .iter()
         .enumerate()
-        .find(|(_, t)| !t.is_done && t.has_bolt && !t.meta_pinned)
+        .find(|(_, t)| !t.is_done && t.human_pinned_shorthand)
         .or_else(|| {
             raw_tasks
                 .iter()
                 .enumerate()
-                .find(|(_, t)| !t.is_done && (t.has_bolt || t.meta_pinned))
+                .find(|(_, t)| !t.is_done && t.meta_pinned)
         })
         .map(|(idx, _)| idx);
 
-    let mut open_idx: i64 = 0;
-    let mut done_idx: i64 = 0;
+    let mut next_open_sort_order: i64 = 0;
+    let mut next_done_sort_order: i64 = 0;
     let mut tasks = Vec::with_capacity(raw_tasks.len());
 
     for (idx, raw) in raw_tasks.into_iter().enumerate() {
         let is_pinned_next = !raw.is_done && chosen_pinned_idx == Some(idx);
         let sort_order = if let Some(explicit) = raw.explicit_sort_order {
+            if raw.is_done {
+                next_done_sort_order = next_done_sort_order.max(explicit.saturating_add(100));
+            } else {
+                next_open_sort_order = next_open_sort_order.max(explicit.saturating_add(100));
+            }
             explicit
         } else if raw.is_done {
-            let order = done_idx * 100;
-            done_idx += 1;
+            let order = next_done_sort_order;
+            next_done_sort_order = next_done_sort_order.saturating_add(100);
             order
         } else {
-            let order = open_idx * 100;
-            open_idx += 1;
+            let order = next_open_sort_order;
+            next_open_sort_order = next_open_sort_order.saturating_add(100);
             order
         };
         let description = tasks_repo::validate_task_description(&raw.description_lines.join("\n"))?;
@@ -761,8 +784,8 @@ mod tests {
 
         let md = serialize_project_markdown(&project, &tasks);
         assert!(has_taskhud_frontmatter(&md));
-        assert!(md.contains("- [ ] ⚡ Sửa lỗi UTF-8 tiếng Việt cho bộ sync <!-- taskhud:id=aaaaaaaa-0000-0000-0000-000000000001,pinned=true -->"));
-        assert!(md.contains("- [x] Khởi tạo workspace Rust <!-- taskhud:id=aaaaaaaa-0000-0000-0000-000000000003 -->"));
+        assert!(md.contains("- [ ] ⚡ Sửa lỗi UTF-8 tiếng Việt cho bộ sync <!-- taskhud:id=aaaaaaaa-0000-0000-0000-000000000001,pinned=true,order=100 -->"));
+        assert!(md.contains("- [x] Khởi tạo workspace Rust <!-- taskhud:id=aaaaaaaa-0000-0000-0000-000000000003,order=0 -->"));
 
         let parsed = parse_project_markdown(&md).expect("parse serialized markdown");
         assert_eq!(parsed.id, project.id);
@@ -778,18 +801,21 @@ mod tests {
         assert_eq!(parsed.tasks[0].description, tasks[0].description);
         assert!(!parsed.tasks[0].is_done);
         assert!(parsed.tasks[0].is_pinned_next);
+        assert_eq!(parsed.tasks[0].sort_order, tasks[0].sort_order);
 
         assert_eq!(parsed.tasks[1].id, tasks[1].id);
         assert_eq!(parsed.tasks[1].title, tasks[1].title);
         assert_eq!(parsed.tasks[1].description, "");
         assert!(!parsed.tasks[1].is_done);
         assert!(!parsed.tasks[1].is_pinned_next);
+        assert_eq!(parsed.tasks[1].sort_order, tasks[1].sort_order);
 
         assert_eq!(parsed.tasks[2].id, tasks[2].id);
         assert_eq!(parsed.tasks[2].title, tasks[2].title);
         assert_eq!(parsed.tasks[2].description, "Done summary line");
         assert!(parsed.tasks[2].is_done);
         assert!(!parsed.tasks[2].is_pinned_next);
+        assert_eq!(parsed.tasks[2].sort_order, tasks[2].sort_order);
     }
 
     #[test]
@@ -893,5 +919,146 @@ Some personal Obsidian note paragraph that should be ignored safely.
 
         let other_fm = "---\ntitle: Meeting Notes\ntags: [team]\n---\n\n# Meeting\n";
         assert!(!has_taskhud_frontmatter(other_fm));
+    }
+
+    #[test]
+    fn literal_leading_lightning_bolt_preserves_titles_and_pin_invariants() {
+        let project = ProjectSummaryDto {
+            id: "proj-bolt-1".to_string(),
+            name: "Bolt Safety".to_string(),
+            color: "#F59E0B".to_string(),
+            status: ProjectStatus::Active,
+            context_note: String::new(),
+            sort_order: 0,
+            open_task_count: 2,
+            done_task_count: 1,
+            next_action: None,
+            updated_at: 1_700_000_000_000,
+        };
+
+        let tasks = vec![
+            TaskDto {
+                id: "t-unpinned-bolt".to_string(),
+                project_id: project.id.clone(),
+                title: "⚡ Hotfix".to_string(),
+                description: String::new(),
+                is_done: false,
+                is_pinned_next: false,
+                sort_order: 100,
+                created_at: 100,
+                updated_at: 100,
+                completed_at: None,
+            },
+            TaskDto {
+                id: "t-pinned-bolt".to_string(),
+                project_id: project.id.clone(),
+                title: "⚡ Pinned".to_string(),
+                description: String::new(),
+                is_done: false,
+                is_pinned_next: true,
+                sort_order: 300,
+                created_at: 101,
+                updated_at: 101,
+                completed_at: None,
+            },
+            TaskDto {
+                id: "t-done-bolt".to_string(),
+                project_id: project.id.clone(),
+                title: "⚡ Done".to_string(),
+                description: String::new(),
+                is_done: true,
+                is_pinned_next: false,
+                sort_order: 200,
+                created_at: 99,
+                updated_at: 105,
+                completed_at: Some(105),
+            },
+        ];
+
+        // 1. Pure TaskHUD round-trip: pinned `"⚡ Pinned"` emits double bolt and preserves
+        //    underlying sort_order (300); unpinned `"⚡ Hotfix"` and done `"⚡ Done"` preserve
+        //    their literal leading bolt and never steal pin.
+        let md = serialize_project_markdown(&project, &tasks);
+        assert!(md.contains(
+            "- [ ] ⚡ ⚡ Pinned <!-- taskhud:id=t-pinned-bolt,pinned=true,order=300 -->"
+        ));
+        assert!(md.contains("- [ ] ⚡ Hotfix <!-- taskhud:id=t-unpinned-bolt,order=100 -->"));
+        assert!(md.contains("- [x] ⚡ Done <!-- taskhud:id=t-done-bolt,order=200 -->"));
+
+        let parsed = parse_project_markdown(&md).expect("parse round-tripped lightning titles");
+        assert_eq!(parsed.tasks.len(), 3);
+
+        let pinned = parsed
+            .tasks
+            .iter()
+            .find(|t| t.id == "t-pinned-bolt")
+            .expect("pinned task");
+        assert_eq!(pinned.title, "⚡ Pinned");
+        assert!(pinned.is_pinned_next);
+        assert!(!pinned.is_done);
+        assert_eq!(pinned.sort_order, 300);
+
+        let unpinned = parsed
+            .tasks
+            .iter()
+            .find(|t| t.id == "t-unpinned-bolt")
+            .expect("unpinned task");
+        assert_eq!(unpinned.title, "⚡ Hotfix");
+        assert!(!unpinned.is_pinned_next);
+        assert!(!unpinned.is_done);
+        assert_eq!(unpinned.sort_order, 100);
+
+        let done = parsed
+            .tasks
+            .iter()
+            .find(|t| t.id == "t-done-bolt")
+            .expect("done task");
+        assert_eq!(done.title, "⚡ Done");
+        assert!(!done.is_pinned_next);
+        assert!(done.is_done);
+        assert_eq!(done.sort_order, 200);
+
+        // 2. Same project with a human-added `- [ ] ⚡ New` task in Obsidian:
+        //    human shorthand strips its `⚡` and claims the single pin slot while all existing
+        //    TaskHUD tasks keep their exact literal `⚡` titles intact.
+        let md_with_human = format!("{md}- [ ] ⚡ New\n");
+        let parsed_with_human =
+            parse_project_markdown(&md_with_human).expect("parse with human-added pinned task");
+        assert_eq!(parsed_with_human.tasks.len(), 4);
+
+        let pinned_after: Vec<&ParsedMarkdownTask> = parsed_with_human
+            .tasks
+            .iter()
+            .filter(|t| t.is_pinned_next)
+            .collect();
+        assert_eq!(pinned_after.len(), 1);
+        assert_eq!(pinned_after[0].title, "New");
+        assert!(!pinned_after[0].is_done);
+
+        let prev_pinned = parsed_with_human
+            .tasks
+            .iter()
+            .find(|t| t.id == "t-pinned-bolt")
+            .expect("previously pinned task");
+        assert_eq!(prev_pinned.title, "⚡ Pinned");
+        assert!(!prev_pinned.is_pinned_next);
+        assert_eq!(prev_pinned.sort_order, 300);
+
+        let unpinned_after = parsed_with_human
+            .tasks
+            .iter()
+            .find(|t| t.id == "t-unpinned-bolt")
+            .expect("unpinned task after human add");
+        assert_eq!(unpinned_after.title, "⚡ Hotfix");
+        assert!(!unpinned_after.is_pinned_next);
+
+        let done_after = parsed_with_human
+            .tasks
+            .iter()
+            .find(|t| t.id == "t-done-bolt")
+            .expect("done task after human add");
+        assert_eq!(done_after.title, "⚡ Done");
+        assert!(done_after.is_done);
+        assert!(!done_after.is_pinned_next);
     }
 }
