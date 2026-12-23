@@ -1,6 +1,8 @@
+use std::io::ErrorKind;
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
+use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 
@@ -110,23 +112,68 @@ fn backup_database_file(conn: &Connection, db_path: &Path, old_ver: i32) -> AppR
         return Ok(());
     }
 
-    // Flush WAL frames into the main DB file prior to copying when possible.
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-
     let file_name = db_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("taskhud.db");
     let backup_path = db_path.with_file_name(format!("{file_name}.bak.{old_ver}"));
 
-    std::fs::copy(db_path, &backup_path).map_err(|e| {
+    // Avoid redundant VACUUM INTO and never overwrite an existing pre-migration backup.
+    if backup_path.exists() {
+        return Ok(());
+    }
+
+    let tmp_path =
+        db_path.with_file_name(format!("{file_name}.bak.{old_ver}.tmp.{}", Uuid::new_v4()));
+    let tmp_path_str = tmp_path.to_str().ok_or_else(|| {
         AppError::DbError(format!(
-            "Failed to backup database to '{}': {e}",
-            backup_path.display()
+            "Failed to backup database: backup path '{}' is not valid UTF-8",
+            tmp_path.display()
         ))
     })?;
 
-    Ok(())
+    if let Err(err) = conn.execute("VACUUM INTO ?1", params![tmp_path_str]) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AppError::DbError(format!(
+            "Failed to backup database to '{}': {err}",
+            backup_path.display()
+        )));
+    }
+
+    promote_backup_if_absent(&tmp_path, &backup_path)
+}
+
+fn promote_backup_if_absent(tmp_path: &Path, backup_path: &Path) -> AppResult<()> {
+    match std::fs::hard_link(tmp_path, backup_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            // Another concurrent process already created the pre-migration backup;
+            // keep it untouched and discard our temp file.
+            let _ = std::fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(_) => {
+            // Fallback for filesystems without hard-link support (e.g. FAT32/exFAT).
+            if backup_path.exists() {
+                let _ = std::fs::remove_file(tmp_path);
+                return Ok(());
+            }
+            if let Err(rename_err) = std::fs::rename(tmp_path, backup_path) {
+                let _ = std::fs::remove_file(tmp_path);
+                if backup_path.exists() {
+                    return Ok(());
+                }
+                return Err(AppError::DbError(format!(
+                    "Failed to finalize database backup at '{}': {rename_err}",
+                    backup_path.display()
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +247,99 @@ mod tests {
         );
 
         drop(conn);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn backup_database_file_uses_vacuum_into_with_active_wal_reader_snapshot() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("taskhud_mig_vacuum_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("taskhud.db");
+
+        {
+            let conn_a = Connection::open(&db_path).expect("open conn A");
+            configure_connection(&conn_a).expect("configure conn A");
+            conn_a
+                .execute_batch(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+                     INSERT INTO items (id, label) VALUES (1, 'initial-row');",
+                )
+                .expect("seed items");
+
+            // Connection B holds an open WAL read snapshot, blocking WAL checkpoint truncation.
+            let conn_b = Connection::open(&db_path).expect("open conn B");
+            configure_connection(&conn_b).expect("configure conn B");
+            conn_b
+                .execute_batch("BEGIN DEFERRED;")
+                .expect("begin read tx");
+            let snapshot_count: i64 = conn_b
+                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                .expect("pin WAL read snapshot");
+            assert_eq!(snapshot_count, 1);
+
+            // Connection A commits a new row that lives strictly in the WAL while B holds its snapshot.
+            conn_a
+                .execute(
+                    "INSERT INTO items (id, label) VALUES (2, 'committed-during-wal-snapshot')",
+                    [],
+                )
+                .expect("commit row 2 on conn A");
+
+            // Run backup while B still holds its read snapshot.
+            backup_database_file(&conn_a, &db_path, 1).expect("VACUUM INTO backup must succeed");
+
+            let expected_bak = temp_dir.join("taskhud.db.bak.1");
+            assert!(expected_bak.is_file(), "backup file must exist");
+
+            // No leftover .tmp.<uuid> files in temp_dir.
+            let leftover_tmps: Vec<_> = std::fs::read_dir(&temp_dir)
+                .expect("read temp dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(
+                leftover_tmps.is_empty(),
+                "Expected no leftover .tmp files, found: {leftover_tmps:?}"
+            );
+
+            // Open the standalone backup DB and verify integrity + latest committed row.
+            let bak_conn = Connection::open(&expected_bak).expect("open backup db");
+            let integrity: String = bak_conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .expect("run PRAGMA integrity_check on backup");
+            assert_eq!(integrity, "ok");
+
+            let latest_label: String = bak_conn
+                .query_row("SELECT label FROM items WHERE id = 2", [], |row| row.get(0))
+                .expect("latest committed row must be present in VACUUM INTO backup");
+            assert_eq!(latest_label, "committed-during-wal-snapshot");
+            drop(bak_conn);
+
+            // Further writes + a second backup call for the same version must NOT overwrite the existing backup.
+            conn_a
+                .execute(
+                    "INSERT INTO items (id, label) VALUES (3, 'post-backup-row')",
+                    [],
+                )
+                .expect("insert row 3");
+            backup_database_file(&conn_a, &db_path, 1)
+                .expect("repeat backup call must preserve existing .bak");
+
+            let bak_conn_after = Connection::open(&expected_bak).expect("re-open backup db");
+            let row_count_after: i64 = bak_conn_after
+                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                .expect("count backup rows");
+            assert_eq!(
+                row_count_after, 2,
+                "Existing pre-migration backup must not be overwritten"
+            );
+
+            conn_b
+                .execute_batch("COMMIT;")
+                .expect("release conn B snapshot");
+        }
+
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
