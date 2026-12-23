@@ -438,6 +438,10 @@ pub fn set_mode(app: &AppHandle, mode: HudMode, expanded_height: f64) -> AppResu
     let current_pos = current_physical_position(&window).ok();
     let _ = apply_safe_position_and_size(&window, current_pos, HUD_WIDTH, target_height, false)?;
 
+    if let Some(state) = app.try_state::<AppState>() {
+        state.set_hud_mode_cache(mode);
+    }
+
     Ok(mode)
 }
 
@@ -449,10 +453,7 @@ pub fn resize_expanded(app: &AppHandle, height: f64) -> AppResult<()> {
     let window = get_hud_window(app)?;
 
     let clamped_height = if let Some(state) = app.try_state::<AppState>() {
-        let mode = state
-            .with_db(|conn| settings_repo::get_all_settings(conn))
-            .map(|settings| settings.hud_mode)
-            .unwrap_or(HudMode::Expanded);
+        let mode = state.get_hud_mode_cache();
         let clamped = clamp_height_for_mode(mode, height);
         if mode == HudMode::Expanded {
             state.set_last_expanded_height(clamped);

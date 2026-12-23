@@ -8,8 +8,12 @@ pub mod state;
 pub mod tray;
 pub mod window;
 
-use tauri::Manager;
+use std::sync::Arc;
+
+use tauri::{Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
+
+use crate::models::dto::{EVENT_DATA_CHANGED, EVENT_SHORTCUT_WARNING};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -29,25 +33,8 @@ pub fn run() {
             let initial_settings = db::settings_repo::get_all_settings(&conn)?;
 
             let app_state = state::AppState::new(conn, data_dir.clone());
-            if let Some(ref vault_dir) = initial_settings.obsidian_vault_dir {
-                let trimmed = vault_dir.trim();
-                if !trimmed.is_empty() {
-                    let db_path = data_dir.join(db::DB_FILENAME);
-                    match taskhud_core::sync::ObsidianMirror::start(
-                        std::path::PathBuf::from(trimmed),
-                        db_path,
-                    ) {
-                        Ok(mirror) => {
-                            app_state.set_obsidian_mirror(Some(mirror));
-                        }
-                        Err(err) => {
-                            app_state.push_warning(format!(
-                                "Failed to start Obsidian Mirror for '{trimmed}': {err}"
-                            ));
-                        }
-                    }
-                }
-            }
+            app_state.set_hud_mode_cache(initial_settings.hud_mode);
+            let startup_obsidian_gen = app_state.current_obsidian_generation();
             app.manage(app_state);
 
             let handle = app.handle();
@@ -62,6 +49,51 @@ pub fn run() {
                 &initial_settings.hotkey_ghost,
             );
             db_watcher::spawn_db_watcher(handle.clone());
+
+            if let Some(ref vault_dir) = initial_settings.obsidian_vault_dir {
+                let trimmed = vault_dir.trim().to_string();
+                if !trimmed.is_empty() {
+                    let db_path = data_dir.join(db::DB_FILENAME);
+                    let startup_handle = handle.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        match taskhud_core::sync::ObsidianMirror::start(
+                            std::path::PathBuf::from(&trimmed),
+                            db_path,
+                        ) {
+                            Ok(mirror) => {
+                                if let Some(state) = startup_handle.try_state::<state::AppState>() {
+                                    match state.install_obsidian_mirror_if_generation(
+                                        startup_obsidian_gen,
+                                        Arc::new(mirror),
+                                    ) {
+                                        Ok(previous) => {
+                                            state::stop_and_drop_obsidian_mirror(previous);
+                                            let _ = startup_handle.emit(EVENT_DATA_CHANGED, ());
+                                        }
+                                        Err(stale) => {
+                                            state::stop_and_drop_obsidian_mirror(Some(stale));
+                                        }
+                                    }
+                                } else {
+                                    mirror.stop();
+                                    drop(mirror);
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(state) = startup_handle.try_state::<state::AppState>() {
+                                    if state.current_obsidian_generation() == startup_obsidian_gen {
+                                        let msg = format!(
+                                            "Failed to start Obsidian Mirror for '{trimmed}': {err}"
+                                        );
+                                        state.push_warning(msg.clone());
+                                        let _ = startup_handle.emit(EVENT_SHORTCUT_WARNING, &msg);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            }
 
             Ok(())
         })
