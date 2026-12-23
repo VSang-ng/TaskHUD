@@ -1,10 +1,14 @@
 //! Manual JSON snapshot & Markdown folder export/import with strict pre-write validation (S7-T02).
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use uuid::Uuid;
 
 use crate::db::{now_ms, projects_repo, settings_repo, tasks_repo};
 use crate::error::{AppError, AppResult};
@@ -292,7 +296,20 @@ pub fn import_markdown_folder(conn: &mut Connection, dir: &Path) -> AppResult<Sy
     let mut seen_project_ids: HashSet<String> = HashSet::new();
 
     for file_path in md_files {
-        let content = read_utf8_file(&file_path)?;
+        let bytes = fs::read(&file_path).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                AppError::NotFound(format!("File '{}' not found", file_path.display()))
+            } else {
+                AppError::DbError(format!(
+                    "Failed to read file '{}': {e}",
+                    file_path.display()
+                ))
+            }
+        })?;
+        let Ok(content) = String::from_utf8(bytes) else {
+            // Skip unrelated non-UTF-8 `.md` files cleanly instead of aborting the folder import.
+            continue;
+        };
         if !has_taskhud_frontmatter(&content) {
             continue;
         }
@@ -334,15 +351,42 @@ pub fn import_markdown_folder(conn: &mut Connection, dir: &Path) -> AppResult<Sy
     })
 }
 
+/// Rejects destructive task wipes during live mirror or base-diff imports before mutating SQLite.
+///
+/// Rejects when:
+/// - `existing_count >= 2 && incoming_count == 0` (blank/truncated file wiping multiple tasks)
+/// - `deletions >= 3 && deletions * 2 > existing_count` (deleting >50% of tasks with at least 3 deletions)
+///
+/// Single-task deletion (`1 -> 0`) is explicitly allowed.
+pub fn check_mass_delete_guard(
+    project_id: &str,
+    existing_count: usize,
+    incoming_count: usize,
+    deletions: usize,
+) -> AppResult<()> {
+    if existing_count >= 2 && incoming_count == 0 {
+        return Err(AppError::ValidationError(format!(
+            "Mass-delete guard blocked sync for project '{project_id}': incoming Markdown has 0 tasks while database has {existing_count} tasks"
+        )));
+    }
+    if deletions >= 3 && deletions.saturating_mul(2) > existing_count {
+        return Err(AppError::ValidationError(format!(
+            "Mass-delete guard blocked sync for project '{project_id}': would delete {deletions} of {existing_count} existing tasks"
+        )));
+    }
+    Ok(())
+}
+
 /// Atomically upserts a single parsed Markdown project and synchronizes its checklist tasks
-/// (inserting new tasks, updating existing ones, and removing tasks deleted from the `.md` file).
+/// (inserting new tasks, updating existing ones, and removing tasks deleted from the `.md` file),
+/// enforcing the mass-delete guard to prevent destructive wipes from live mirror writes.
 pub(crate) fn upsert_parsed_markdown_project(
     conn: &mut Connection,
     parsed: &ParsedMarkdownProject,
 ) -> AppResult<()> {
     let now = now_ms();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    upsert_parsed_markdown_project_tx(&tx, parsed, now)?;
+    upsert_parsed_markdown_project_tx_inner(&tx, parsed, now, true)?;
     upsert_setting_tx(&tx, settings_repo::KEY_HAS_SEEDED, "true", now)?;
     reconcile_active_project_tx(&tx, None, now)?;
     tx.commit()?;
@@ -354,9 +398,44 @@ pub(crate) fn upsert_parsed_markdown_project_tx(
     parsed: &ParsedMarkdownProject,
     now: i64,
 ) -> AppResult<()> {
+    upsert_parsed_markdown_project_tx_inner(tx, parsed, now, false)
+}
+
+fn upsert_parsed_markdown_project_tx_inner(
+    tx: &Transaction<'_>,
+    parsed: &ParsedMarkdownProject,
+    now: i64,
+    enforce_mass_delete_guard: bool,
+) -> AppResult<()> {
     let valid_name = projects_repo::validate_project_name(&parsed.name)?;
     let valid_color = projects_repo::validate_project_color(&parsed.color)?;
     let valid_note = projects_repo::validate_context_note(&parsed.context_note)?;
+
+    let existing_task_ids: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT id FROM tasks WHERE project_id = ?1")?;
+        let rows = stmt.query_map(params![parsed.id], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        ids
+    };
+
+    let incoming_ids: HashSet<&str> = parsed.tasks.iter().map(|t| t.id.as_str()).collect();
+    let ids_to_delete: Vec<&str> = existing_task_ids
+        .iter()
+        .filter(|existing_id| !incoming_ids.contains(existing_id.as_str()))
+        .map(String::as_str)
+        .collect();
+
+    if enforce_mass_delete_guard {
+        check_mass_delete_guard(
+            &parsed.id,
+            existing_task_ids.len(),
+            parsed.tasks.len(),
+            ids_to_delete.len(),
+        )?;
+    }
 
     tx.execute(
         "INSERT INTO projects (id, name, color, status, context_note, sort_order, created_at, updated_at)
@@ -385,9 +464,7 @@ pub(crate) fn upsert_parsed_markdown_project_tx(
         params![parsed.id],
     )?;
 
-    let mut incoming_ids: HashSet<&str> = HashSet::with_capacity(parsed.tasks.len());
     for task in &parsed.tasks {
-        incoming_ids.insert(task.id.as_str());
         let valid_title = tasks_repo::validate_task_title(&task.title)?;
         let valid_description = tasks_repo::validate_task_description(&task.description)?;
         let is_done_int = i64::from(task.is_done);
@@ -434,20 +511,8 @@ pub(crate) fn upsert_parsed_markdown_project_tx(
     }
 
     // Remove tasks that were deleted from the Markdown checklist for this project.
-    let existing_task_ids: Vec<String> = {
-        let mut stmt = tx.prepare("SELECT id FROM tasks WHERE project_id = ?1")?;
-        let rows = stmt.query_map(params![parsed.id], |row| row.get::<_, String>(0))?;
-        let mut ids = Vec::new();
-        for row in rows {
-            ids.push(row?);
-        }
-        ids
-    };
-
-    for existing_id in existing_task_ids {
-        if !incoming_ids.contains(existing_id.as_str()) {
-            tx.execute("DELETE FROM tasks WHERE id = ?1", params![existing_id])?;
-        }
+    for existing_id in ids_to_delete {
+        tx.execute("DELETE FROM tasks WHERE id = ?1", params![existing_id])?;
     }
 
     Ok(())
@@ -668,21 +733,94 @@ pub(crate) fn is_markdown_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+const ATOMIC_RENAME_MAX_ATTEMPTS: usize = 5;
+const ATOMIC_RENAME_RETRY_DELAY_MS: u64 = 25;
+
+fn is_transient_rename_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Atomically writes UTF-8 content to `path` via a sibling temp file, `File::sync_all()`,
+/// and `fs::rename` (with short retries for transient Windows sharing violations).
 pub(crate) fn write_utf8_file(path: &Path, content: &str) -> AppResult<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
+    let parent_dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
             fs::create_dir_all(parent).map_err(|e| {
                 AppError::DbError(format!(
                     "Failed to create directory '{}': {e}",
                     parent.display()
                 ))
             })?;
+            parent
+        }
+        _ => Path::new("."),
+    };
+
+    let filename = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "taskhud".to_string());
+
+    let temp_path = parent_dir.join(format!(".{filename}.{}.tmp", Uuid::new_v4()));
+
+    let write_and_sync_result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        // Explicitly close the handle before renaming (required on Windows).
+        drop(file);
+        Ok(())
+    })();
+
+    if let Err(err) = write_and_sync_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(AppError::DbError(format!(
+            "Failed to write temporary file '{}' for '{}': {err}",
+            temp_path.display(),
+            path.display()
+        )));
+    }
+
+    let mut last_rename_err: Option<io::Error> = None;
+    for attempt in 1..=ATOMIC_RENAME_MAX_ATTEMPTS {
+        match fs::rename(&temp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let should_retry =
+                    attempt < ATOMIC_RENAME_MAX_ATTEMPTS && is_transient_rename_error(&err);
+                last_rename_err = Some(err);
+                if should_retry {
+                    thread::sleep(Duration::from_millis(ATOMIC_RENAME_RETRY_DELAY_MS));
+                } else {
+                    break;
+                }
+            }
         }
     }
-    fs::write(path, content.as_bytes()).map_err(|e| {
-        AppError::DbError(format!("Failed to write file '{}': {e}", path.display()))
-    })?;
-    Ok(())
+
+    let _ = fs::remove_file(&temp_path);
+    let err = last_rename_err.expect("rename loop failed without recording error");
+    Err(AppError::DbError(format!(
+        "Failed to atomically replace file '{}': {err}",
+        path.display()
+    )))
 }
 
 fn read_utf8_file(path: &Path) -> AppResult<String> {
@@ -977,6 +1115,157 @@ mod tests {
             restored_tasks[0].description,
             "Dòng 1: chi tiết task\nDòng 2: kiểm tra Obsidian"
         );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn atomic_write_utf8_file_replaces_cleanly_with_no_leftover_tmp_files() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "taskhud_atomic_write_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let target_path = temp_dir.join("project-12345678.md");
+
+        write_utf8_file(&target_path, "first version — tiếng Việt").expect("initial atomic write");
+        assert_eq!(
+            fs::read_to_string(&target_path).expect("read initial"),
+            "first version — tiếng Việt"
+        );
+
+        write_utf8_file(&target_path, "second version — updated").expect("overwrite atomic write");
+        assert_eq!(
+            fs::read_to_string(&target_path).expect("read updated"),
+            "second version — updated"
+        );
+
+        // Verify no `.tmp` sibling files remain in the target directory.
+        let entries: Vec<String> = fs::read_dir(&temp_dir)
+            .expect("read temp_dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["project-12345678.md".to_string()]);
+
+        // Verify failed rename (target path is an existing directory) also cleans up its `.tmp`.
+        let dir_target = temp_dir.join("already-a-dir");
+        fs::create_dir_all(&dir_target).expect("create dir target");
+        assert!(write_utf8_file(&dir_target, "should fail").is_err());
+
+        let leftovers: Vec<String> = fs::read_dir(&temp_dir)
+            .expect("re-read temp_dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "Expected zero leftover .tmp files, found: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn mass_delete_guard_rejects_wipes_and_allows_single_task_deletion() {
+        // Direct guard checks:
+        assert!(check_mass_delete_guard("p1", 1, 0, 1).is_ok()); // 1 -> 0 allowed
+        assert!(check_mass_delete_guard("p1", 4, 2, 2).is_ok()); // 2 deletions (< 3) allowed
+        assert!(check_mass_delete_guard("p1", 6, 3, 3).is_ok()); // 50% exactly allowed
+        assert!(matches!(
+            check_mass_delete_guard("p1", 2, 0, 2),
+            Err(AppError::ValidationError(_))
+        ));
+        assert!(matches!(
+            check_mass_delete_guard("p1", 4, 0, 4),
+            Err(AppError::ValidationError(_))
+        ));
+        assert!(matches!(
+            check_mass_delete_guard("p1", 5, 2, 3),
+            Err(AppError::ValidationError(_))
+        ));
+
+        // End-to-end DB check: 4 -> 0 rejected without modifying DB.
+        let mut conn = open_test_db();
+        let proj =
+            projects_repo::create_project(&mut conn, "Guarded Project", "#F59E0B").expect("proj");
+        for idx in 1..=4 {
+            tasks_repo::create_task(&mut conn, &proj.id, &format!("Task {idx}")).expect("task");
+        }
+
+        let wipe_parsed = ParsedMarkdownProject {
+            id: proj.id.clone(),
+            name: "Should Not Mutate".to_string(),
+            status: ProjectStatus::Active,
+            color: "#F59E0B".to_string(),
+            sort_order: 0,
+            context_note: String::new(),
+            tasks: Vec::new(),
+        };
+        assert!(matches!(
+            upsert_parsed_markdown_project(&mut conn, &wipe_parsed),
+            Err(AppError::ValidationError(_))
+        ));
+
+        let summary_after_reject =
+            projects_repo::get_project_summary(&conn, &proj.id).expect("summary");
+        assert_eq!(summary_after_reject.name, "Guarded Project");
+        assert_eq!(
+            tasks_repo::list_tasks_for_project(&conn, &proj.id)
+                .expect("list")
+                .len(),
+            4
+        );
+
+        // Single-task project: 1 -> 0 MUST be allowed.
+        let single_proj =
+            projects_repo::create_project(&mut conn, "Single Task Project", "#10B981")
+                .expect("single proj");
+        tasks_repo::create_task(&mut conn, &single_proj.id, "Only task").expect("only task");
+        let clear_single = ParsedMarkdownProject {
+            id: single_proj.id.clone(),
+            name: "Single Task Project".to_string(),
+            status: ProjectStatus::Active,
+            color: "#10B981".to_string(),
+            sort_order: 100,
+            context_note: String::new(),
+            tasks: Vec::new(),
+        };
+        upsert_parsed_markdown_project(&mut conn, &clear_single)
+            .expect("single-task deletion 1 -> 0 must be allowed");
+        assert!(tasks_repo::list_tasks_for_project(&conn, &single_proj.id)
+            .expect("list single")
+            .is_empty());
+    }
+
+    #[test]
+    fn import_markdown_folder_skips_unrelated_non_utf8_md_files() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("taskhud_md_non_utf8_test_{}", uuid::Uuid::new_v4()));
+
+        let mut src_conn = open_test_db();
+        let proj =
+            projects_repo::create_project(&mut src_conn, "Valid Project", "#F59E0B").expect("proj");
+        tasks_repo::create_task(&mut src_conn, &proj.id, "Valid UTF-8 task").expect("task");
+
+        export_markdown_folder(&src_conn, &temp_dir).expect("export valid project");
+
+        // Write an unrelated non-UTF-8 `.md` file (invalid UTF-8 byte sequence) in the same folder.
+        fs::write(
+            temp_dir.join("legacy-non-utf8.md"),
+            [0xFF, 0xFE, 0x00, 0x80, b'#', b' ', b'B', b'a', b'd'],
+        )
+        .expect("write non-utf8 file");
+
+        let mut dst_conn = open_test_db();
+        let report = import_markdown_folder(&mut dst_conn, &temp_dir)
+            .expect("import must skip non-UTF-8 .md file cleanly");
+        assert_eq!(report.projects_count, 1);
+        assert_eq!(report.tasks_count, 1);
+
+        let restored = projects_repo::list_project_summaries(&dst_conn).expect("list projects");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, proj.id);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
