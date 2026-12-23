@@ -29,6 +29,8 @@ pub const DEFAULT_DEBOUNCE_MS: u64 = 400;
 pub const ARCHIVE_DIR_NAME: &str = ".taskhud-archive";
 const POLL_TICK_MS: u64 = 100;
 const DB_CHECK_INTERVAL_MS: u64 = 250;
+const ARCHIVE_RENAME_MAX_ATTEMPTS: usize = 5;
+const ARCHIVE_RENAME_RETRY_DELAY_MS: u64 = 25;
 
 /// Deterministic zero-dependency 64-bit FNV-1a content hash used for echo-loop prevention.
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -232,6 +234,112 @@ fn next_conflict_copy_path(vault_dir: &Path, file_name: &str) -> PathBuf {
         }
         counter += 1;
     }
+}
+
+/// Chooses the non-destructive archive destination inside `<vault>/.taskhud-archive/`:
+/// - Clean delete: `<file_name>` (or `<stem>-<YYYYMMDD-HHMMSS>.md` on collision).
+/// - Delete-vs-edit conflict: `<stem>.conflict-<YYYYMMDD-HHMMSS>.md`.
+fn next_archive_path(vault_dir: &Path, file_name: &str, is_conflict: bool) -> PathBuf {
+    let archive_dir = vault_dir.join(ARCHIVE_DIR_NAME);
+    let stem = file_stem_without_md(file_name);
+    let ts = current_utc_timestamp_compact();
+
+    if is_conflict {
+        let primary = archive_dir.join(format!("{stem}.conflict-{ts}.md"));
+        if !primary.exists() {
+            return primary;
+        }
+        let mut counter: usize = 1;
+        loop {
+            let candidate = archive_dir.join(format!("{stem}.conflict-{ts}-{counter}.md"));
+            if !candidate.exists() {
+                return candidate;
+            }
+            counter += 1;
+        }
+    }
+
+    let primary = archive_dir.join(file_name);
+    if !primary.exists() {
+        return primary;
+    }
+
+    let dated = archive_dir.join(format!("{stem}-{ts}.md"));
+    if !dated.exists() {
+        return dated;
+    }
+
+    let mut counter: usize = 1;
+    loop {
+        let candidate = archive_dir.join(format!("{stem}-{ts}-{counter}.md"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn is_transient_fs_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn move_file_to_archive(src: &Path, dst: &Path) -> AppResult<()> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            AppError::DbError(format!(
+                "Failed to create archive directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 1..=ARCHIVE_RENAME_MAX_ATTEMPTS {
+        match fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let retry = attempt < ARCHIVE_RENAME_MAX_ATTEMPTS && is_transient_fs_error(&err);
+                last_err = Some(err);
+                if retry {
+                    thread::sleep(Duration::from_millis(ARCHIVE_RENAME_RETRY_DELAY_MS));
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fs::copy(src, dst).map_err(|copy_err| {
+        let rename_msg = last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "unknown error".to_string());
+        AppError::DbError(format!(
+            "Failed to archive '{}' to '{}' (rename: {rename_msg}; copy: {copy_err})",
+            src.display(),
+            dst.display()
+        ))
+    })?;
+    fs::remove_file(src).map_err(|rm_err| {
+        AppError::DbError(format!(
+            "Archived '{}' to '{}' but failed to remove original: {rm_err}",
+            src.display(),
+            dst.display()
+        ))
+    })?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -599,9 +707,12 @@ struct ReconcileOutcome {
     disk_written: bool,
 }
 
-/// Scans `vault_dir` for existing syncable TaskHUD `.md` files and returns `project_id -> file_path`.
-fn scan_existing_taskhud_files(vault_dir: &Path) -> HashMap<String, PathBuf> {
-    let mut map = HashMap::new();
+/// Scans `vault_dir` for existing syncable TaskHUD `.md` files and returns
+/// `project_id -> Vec<PathBuf>` so duplicate project IDs are detected instead of silently overwritten.
+///
+/// Non-UTF-8 unrelated `.md` files, conflict copies, and `.taskhud-archive/` are skipped cleanly.
+fn scan_existing_taskhud_files(vault_dir: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let mut map: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let Ok(entries) = fs::read_dir(vault_dir) else {
         return map;
     };
@@ -620,7 +731,7 @@ fn scan_existing_taskhud_files(vault_dir: &Path) -> HashMap<String, PathBuf> {
             continue;
         };
         if let Some(project_id) = extract_frontmatter_project_id(&content) {
-            map.insert(project_id, path);
+            map.entry(project_id).or_default().push(path);
         }
     }
     map
@@ -794,10 +905,24 @@ fn reconcile_single_project(
             }
         }
 
-        // Case 5: Deleted in DB (`!db_exists && base_exists`) — remove sync state.
-        (None, _, Some(_)) => {
+        // Case 5: Deleted in DB (`!db_exists && base_exists`) — archive non-destructively into
+        // `<vault>/.taskhud-archive/` (or `<stem>.conflict-<ts>.md` on delete-vs-edit conflict)
+        // and delete the `obsidian_sync_state` row so the project never resurrects on restart.
+        (None, maybe_disk, Some(base_row)) => {
+            let mut archived = false;
+            if let Some(disk_file) = maybe_disk {
+                let is_edit_conflict = disk_file.hash_hex != base_row.last_file_hash;
+                let archive_path =
+                    next_archive_path(ctx.vault_dir, &disk_file.file_name, is_edit_conflict);
+                move_file_to_archive(&disk_file.path, &archive_path)?;
+                ctx.hashes.remove(&normalize_path_key(&disk_file.path));
+                archived = true;
+            }
             delete_sync_state(conn, ctx.vault_key, project_id)?;
-            Ok(ReconcileOutcome::default())
+            Ok(ReconcileOutcome {
+                db_changed: false,
+                disk_written: archived,
+            })
         }
 
         // Case 6 & Brand-new DB project (`db_exists && !disk_exists`):
@@ -970,9 +1095,20 @@ pub fn sync_db_to_vault_once(
     let mut files_written: usize = 0;
 
     for project_id in all_project_ids {
+        let disk_paths = existing_by_id.get(&project_id);
+        if let Some(paths) = disk_paths {
+            if paths.len() > 1 {
+                eprintln!(
+                    "[taskhud-obsidian] Skipping project '{project_id}' because {} vault files claim the same project id: {paths:?}",
+                    paths.len()
+                );
+                continue;
+            }
+        }
+
         let db_snap = db_snapshots.get(&project_id);
         let base_row = sync_states.get(&project_id);
-        let disk_file = match existing_by_id.get(&project_id) {
+        let disk_file = match disk_paths.and_then(|paths| paths.first()) {
             Some(path) => read_disk_project_file(path)?,
             None => None,
         };
@@ -1036,6 +1172,18 @@ pub fn sync_file_to_db_once(
     };
 
     let vault_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let existing_by_id = scan_existing_taskhud_files(vault_dir);
+    if let Some(paths) = existing_by_id.get(&project_id) {
+        if paths.len() > 1 {
+            eprintln!(
+                "[taskhud-obsidian] Skipping file '{}' because {} vault files claim duplicate project id '{project_id}': {paths:?}",
+                file_path.display(),
+                paths.len()
+            );
+            return Ok(false);
+        }
+    }
+
     let vault_key = normalize_vault_dir_key(vault_dir);
     let db_snap = load_db_project_snapshot(conn, &project_id)?;
     let base_row = load_sync_state(conn, &vault_key, &project_id)?;
