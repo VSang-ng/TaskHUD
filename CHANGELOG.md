@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to **TaskHUD** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.4.0] - 2026-12-23
+
+Initial public open-source release of **TaskHUD** — a local-first, always-on-top floating Rust/Tauri v2 HUD for multi-project developers on Windows 10/11.
+
+### Added
+
+- **Tactical Obsidian HUD (Unified `400px` Desktop UI):**
+  - Seamless roll-up between **Mini Pill (`400 × 46 px`)** and **Expanded Card (`400px` adaptive height)** with zero horizontal jump and multi-monitor safe coordinate clamping.
+  - **Background-Only Alpha (`40%–100%`)** backdrop translucency keeping foreground typography at crisp `100%` opacity.
+  - **Atomic Single Next Action & 4-Second Undo (`Ctrl+Z`):** Explicit `Pin as Next` or automatic promotion (`Auto · Top #1`), drag-and-drop task reordering, and 4s Undo toast restoring completion state and pinned status.
+  - **Context Breadcrumb (`path:line`):** Monospace "where I left off" note with `400ms` debounced auto-save and 1-click Copy (extracts `file:line` references or copies the full note).
+  - **In-Place Quick Switcher & Quick Capture (`Ctrl+Alt+Space`):** Switch active project or capture tasks via `+ <title>` inside the unified `400px` shell, restoring focus to the previous foreground `HWND` on `Enter` / `Esc`.
+  - **System Tray** integration for quick toggle, Ghost Mode, and app control.
+
+- **SQLite WAL v2 & Shared Rust Core (`taskhud-core`):**
+  - Local-first SQLite WAL database (`%APPDATA%\com.taskhud.desktop\taskhud.db`, overrideable via `TASKHUD_DATA_DIR`) with automatic pre-migration backups.
+  - Schema v2 migration adding `tasks.description` alongside partial unique index enforcement for one pinned Next Action per project.
+
+- **Ghost Click-Through Mode:**
+  - Toggle `WS_EX_TRANSPARENT` click-through (`Ctrl+Alt+G`) so clicks and scrolling pass straight through to editors underneath, automatically suspending when Quick Switcher opens.
+
+- **Windows Autostart & Live-Rebindable Global Hotkeys:**
+  - Focus-safe visibility toggle (`Ctrl+Alt+H` via Win32 `SW_SHOWNOACTIVATE`), Quick Switcher (`Ctrl+Alt+Space`), and Ghost Mode (`Ctrl+Alt+G`) — all live-rebindable in Settings with soft OS-conflict warnings.
+  - Windows Autostart toggle, single-instance lock, and strict offline Content Security Policy (`default-src 'self'`).
+
+- **Taskbar Icon & In-HUD Quit:**
+  - Visible in the Windows Taskbar by default, with a **Show Icon in Taskbar** toggle and a direct **Quit TaskHUD** button inside Settings.
+
+- **Task Descriptions & In-Place `400px` Task Detail View:**
+  - Click any task (Next Action Hero, Up Next, or Done) to read/edit full multi-line titles and up to **4,000-character descriptions** with `400ms` debounced auto-save, 1-click Copy, Pin/Complete/Delete controls, and `Esc` back.
+  - Optional description toggle inside Quick Add, `hud add --desc` (`-d`) CLI option, and Markdown `  > ` indented blockquote serialization/parsing.
+
+- **Companion CLI (`hud`) with Live `< 500ms` WAL Sync:**
+  - Full terminal workflow (`next`, `done`, `add [--desc]`, `switch`, `ctx`, `list`, `pin`, `export`/`import` JSON & Markdown) with structured `--json` output.
+  - Desktop HUD polls SQLite `PRAGMA data_version` (`300ms`) for automatic `< 500ms` refresh when external CLI/MCP edits occur.
+
+- **Local MCP Server (`taskhud-mcp`):**
+  - Zero-network `stdio` JSON-RPC 2.0 server exposing **6 tools**: `list_projects`, `get_next_action`, `complete_task`, `add_task` (with optional `description` and `pin_as_next`), `update_task`, and `update_context`.
+
+- **Obsidian / Markdown 2-Way Mirror & Validated Backup:**
+  - Bi-directional `.md` folder sync driven by `notify` (`400ms` debounce) with deterministic 64-bit FNV-1a content-hash echo-loop prevention and `  > ` indented blockquotes for task descriptions.
+  - Schema-validated JSON snapshot and Markdown folder export/import from both Settings UI and `hud` CLI.
+
+- **Verification & Distribution Footprint:**
+  - **71 passing** workspace unit and integration tests across `taskhud-core`, `taskhud-cli`, `taskhud-mcp`, and `src-tauri`.
+  - Release artifacts: `~2.4 MB` NSIS installer, `~3.3 MB` MSI installer, `~1.5 MB` `hud.exe`, and `~1.4 MB` `taskhud-mcp.exe`.

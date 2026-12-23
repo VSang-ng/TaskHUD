@@ -1,0 +1,256 @@
+//! Frozen Rust IPC DTOs (1-to-1 camelCase match with `src/types/hud.ts`).
+//!
+//! Spec reference: `docs/02-technical-spec.md` §4.
+//!
+//! Note for Tauri v2 command handlers:
+//! `src/lib/ipc.ts` invokes commands with flat camelCase argument objects
+//! (e.g. `invoke('project_update_context', { id, contextNote })`), which Tauri v2
+//! automatically maps to snake_case command parameters (`id: String, context_note: String`).
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+
+pub const HUD_WINDOW_LABEL: &str = "hud";
+pub const HUD_WIDTH: f64 = 400.0;
+pub const HUD_PILL_HEIGHT: f64 = 46.0;
+pub const HUD_EXPANDED_MIN_HEIGHT: f64 = 260.0;
+pub const HUD_EXPANDED_MAX_HEIGHT: f64 = 580.0;
+pub const HUD_EXPANDED_DEFAULT_HEIGHT: f64 = 480.0;
+
+pub const HUD_OPACITY_MIN: f64 = 0.40;
+pub const HUD_OPACITY_MAX: f64 = 1.00;
+pub const HUD_OPACITY_DEFAULT: f64 = 0.92;
+
+pub const TASK_DESCRIPTION_MAX_CHARS: usize = 4000;
+
+pub const DEFAULT_HOTKEY_TOGGLE: &str = "Ctrl+Alt+H";
+pub const DEFAULT_HOTKEY_SWITCHER: &str = "Ctrl+Alt+Space";
+pub const DEFAULT_HOTKEY_GHOST: &str = "Ctrl+Alt+G";
+
+pub const EVENT_MODE_CHANGED: &str = "hud://mode-changed";
+pub const EVENT_OPEN_SWITCHER: &str = "hud://open-switcher";
+pub const EVENT_SHORTCUT_WARNING: &str = "hud://shortcut-warning";
+pub const EVENT_ALWAYS_ON_TOP_CHANGED: &str = "hud://always-on-top-changed";
+pub const EVENT_GHOST_MODE_CHANGED: &str = "hud://ghost-mode-changed";
+pub const EVENT_HOTKEYS_UPDATED: &str = "hud://hotkeys-updated";
+pub const EVENT_DATA_CHANGED: &str = "hud://data-changed";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectStatus {
+    Active,
+    Paused,
+    Done,
+}
+
+impl ProjectStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Done => "done",
+        }
+    }
+}
+
+impl TryFrom<&str> for ProjectStatus {
+    type Error = AppError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "active" => Ok(Self::Active),
+            "paused" => Ok(Self::Paused),
+            "done" => Ok(Self::Done),
+            other => Err(AppError::ValidationError(format!(
+                "Invalid project status: '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HudMode {
+    Pill,
+    Expanded,
+}
+
+impl HudMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pill => "pill",
+            Self::Expanded => "expanded",
+        }
+    }
+}
+
+impl TryFrom<&str> for HudMode {
+    type Error = AppError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "pill" => Ok(Self::Pill),
+            "expanded" => Ok(Self::Expanded),
+            other => Err(AppError::ValidationError(format!(
+                "Invalid HUD mode: '{other}'"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDto {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub is_done: bool,
+    pub is_pinned_next: bool,
+    pub sort_order: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummaryDto {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub status: ProjectStatus,
+    pub context_note: String,
+    pub sort_order: i64,
+    pub open_task_count: i64,
+    pub done_task_count: i64,
+    pub next_action: Option<TaskDto>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDetailDto {
+    pub project: ProjectSummaryDto,
+    pub tasks: Vec<TaskDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDetailUpdateDto {
+    pub project: ProjectSummaryDto,
+    pub tasks: Vec<TaskDto>,
+    pub previous_was_pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDeleteResultDto {
+    pub next_active_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowPositionDto {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeysDto {
+    pub hotkey_toggle: String,
+    pub hotkey_switcher: String,
+    pub hotkey_ghost: String,
+}
+
+pub const BACKUP_SCHEMA_VERSION: u32 = 1;
+
+fn default_show_in_taskbar() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HudSettingsDto {
+    pub active_project_id: Option<String>,
+    pub hud_mode: HudMode,
+    pub opacity: f64,
+    pub always_on_top: bool,
+    pub window_x: Option<f64>,
+    pub window_y: Option<f64>,
+    pub hotkey_toggle: String,
+    pub hotkey_switcher: String,
+    pub hotkey_ghost: String,
+    pub ghost_mode: bool,
+    pub autostart_enabled: bool,
+    #[serde(default)]
+    pub obsidian_vault_dir: Option<String>,
+    #[serde(default = "default_show_in_taskbar")]
+    pub show_in_taskbar: bool,
+}
+
+impl Default for HudSettingsDto {
+    fn default() -> Self {
+        Self {
+            active_project_id: None,
+            hud_mode: HudMode::Expanded,
+            opacity: HUD_OPACITY_DEFAULT,
+            always_on_top: true,
+            window_x: None,
+            window_y: None,
+            hotkey_toggle: DEFAULT_HOTKEY_TOGGLE.to_string(),
+            hotkey_switcher: DEFAULT_HOTKEY_SWITCHER.to_string(),
+            hotkey_ghost: DEFAULT_HOTKEY_GHOST.to_string(),
+            ghost_mode: false,
+            autostart_enabled: false,
+            obsidian_vault_dir: None,
+            show_in_taskbar: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HudBootstrapDto {
+    pub settings: HudSettingsDto,
+    pub projects: Vec<ProjectSummaryDto>,
+    pub active_tasks: Vec<TaskDto>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedProjectDto {
+    pub project: ProjectSummaryDto,
+    pub tasks: Vec<TaskDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupSnapshotDto {
+    pub schema_version: u32,
+    pub exported_at: i64,
+    pub settings: HudSettingsDto,
+    pub projects: Vec<ExportedProjectDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncReportDto {
+    pub projects_count: usize,
+    pub tasks_count: usize,
+    pub files_written: usize,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObsidianSyncStatusDto {
+    pub enabled: bool,
+    pub vault_dir: Option<String>,
+    pub last_synced_at: Option<i64>,
+    pub synced_files: usize,
+}

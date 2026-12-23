@@ -1,0 +1,15 @@
+[package]
+name = "taskhud-mcp"
+version = "1.4.0"
+description = "Local stdio JSON-RPC 2.0 MCP server for TaskHUD"
+authors = ["TaskHUD"]
+edition = "2021"
+
+[[bin]]
+name = "taskhud-mcp"
+path = "src/main.rs"
+
+[dependencies]
+taskhud-core = { path = "../taskhud-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

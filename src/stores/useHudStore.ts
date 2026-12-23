@@ -1,0 +1,1236 @@
+import { create } from 'zustand';
+import { DEFAULT_HOTKEYS, HUD_OPACITY, HUD_TIMINGS } from '../lib/constants';
+import { ipc, normalizeIpcError } from '../lib/ipc';
+import type {
+  AppErrorDto,
+  HotkeysDto,
+  HudMode,
+  HudSettingsDto,
+  ObsidianSyncStatusDto,
+  ProjectSummaryDto,
+  ProjectUpdateInput,
+  SettingsUpdateHotkeysInput,
+  SyncReportDto,
+  TaskDto,
+  TaskUpdateDetailsInput,
+  UndoToastState,
+} from '../types/hud';
+
+const DEFAULT_SETTINGS: HudSettingsDto = {
+  activeProjectId: null,
+  hudMode: 'expanded',
+  opacity: HUD_OPACITY.DEFAULT,
+  alwaysOnTop: true,
+  windowX: null,
+  windowY: null,
+  hotkeyToggle: DEFAULT_HOTKEYS.TOGGLE,
+  hotkeySwitcher: DEFAULT_HOTKEYS.SWITCHER,
+  hotkeyGhost: DEFAULT_HOTKEYS.GHOST,
+  ghostMode: false,
+  autostartEnabled: false,
+  obsidianVaultDir: null,
+  showInTaskbar: true,
+};
+
+let undoTimerId: ReturnType<typeof setTimeout> | null = null;
+let opacityRequestSeq = 0;
+let externalRefreshSeq = 0;
+
+function clearUndoTimer(): void {
+  if (undoTimerId !== null) {
+    clearTimeout(undoTimerId);
+    undoTimerId = null;
+  }
+}
+
+export function clampOpacity(value: number): number {
+  if (!Number.isFinite(value)) {
+    return HUD_OPACITY.DEFAULT;
+  }
+  const clamped = Math.min(HUD_OPACITY.MAX, Math.max(HUD_OPACITY.MIN, value));
+  return Math.round(clamped * 100) / 100;
+}
+
+export function applyHudAlpha(opacity: number): void {
+  if (typeof document === 'undefined') {
+    return;
+  }
+  const clamped = clampOpacity(opacity);
+  document.documentElement.style.setProperty('--hud-alpha', clamped.toFixed(2));
+}
+
+export function computeNextAction(tasks: readonly TaskDto[]): TaskDto | null {
+  const openTasks = tasks.filter((task) => !task.isDone);
+  if (openTasks.length === 0) {
+    return null;
+  }
+  const pinned = openTasks.find((task) => task.isPinnedNext);
+  if (pinned) {
+    return pinned;
+  }
+  const sorted = [...openTasks].sort((a, b) => {
+    if (a.sortOrder !== b.sortOrder) {
+      return a.sortOrder - b.sortOrder;
+    }
+    return a.createdAt - b.createdAt;
+  });
+  return sorted[0] ?? null;
+}
+
+function upsertProjectSummary(
+  projects: readonly ProjectSummaryDto[],
+  updated: ProjectSummaryDto,
+): ProjectSummaryDto[] {
+  const idx = projects.findIndex((project) => project.id === updated.id);
+  if (idx === -1) {
+    return [...projects, updated];
+  }
+  return projects.map((project) =>
+    project.id === updated.id ? updated : project,
+  );
+}
+
+function syncProjectSummaryFromTasks(
+  projects: readonly ProjectSummaryDto[],
+  projectId: string,
+  tasks: readonly TaskDto[],
+): ProjectSummaryDto[] {
+  const openTaskCount = tasks.filter((task) => !task.isDone).length;
+  const doneTaskCount = tasks.length - openTaskCount;
+  const nextAction = computeNextAction(tasks);
+  const now = Date.now();
+
+  return projects.map((project) =>
+    project.id === projectId
+      ? {
+          ...project,
+          openTaskCount,
+          doneTaskCount,
+          nextAction,
+          updatedAt: now,
+        }
+      : project,
+  );
+}
+
+export interface HudStoreState {
+  initialized: boolean;
+  loading: boolean;
+  error: AppErrorDto | null;
+  settings: HudSettingsDto;
+  projects: ProjectSummaryDto[];
+  activeTasks: TaskDto[];
+  warnings: string[];
+  undoToast: UndoToastState | null;
+  selectedTaskId: string | null;
+  switcherOpen: boolean;
+  opacityOpen: boolean;
+  settingsOpen: boolean;
+  obsidianSyncStatus: ObsidianSyncStatusDto | null;
+
+  bootstrap: () => Promise<void>;
+  refreshFromExternalChange: () => Promise<void>;
+  setActiveProject: (id: string) => Promise<void>;
+  createProject: (
+    name: string,
+    color: string,
+  ) => Promise<ProjectSummaryDto | null>;
+  updateProject: (
+    input: ProjectUpdateInput,
+  ) => Promise<ProjectSummaryDto | null>;
+  deleteProject: (id: string) => Promise<void>;
+  updateContextNote: (id: string, contextNote: string) => Promise<void>;
+
+  createTask: (
+    title: string,
+    projectId?: string,
+    description?: string,
+  ) => Promise<TaskDto | null>;
+  updateTaskTitle: (id: string, title: string) => Promise<TaskDto | null>;
+  updateTaskDetails: (input: TaskUpdateDetailsInput) => Promise<TaskDto | null>;
+  openTaskDetail: (taskId: string) => void;
+  closeTaskDetail: () => void;
+  toggleTaskDone: (id: string, isDone: boolean) => Promise<void>;
+  undoLastComplete: () => Promise<void>;
+  dismissUndoToast: () => void;
+  pinTaskAsNext: (id: string) => Promise<void>;
+  deleteTask: (id: string) => Promise<void>;
+  reorderTasks: (orderedIds: string[]) => Promise<void>;
+
+  setOpacity: (opacity: number) => Promise<void>;
+  setOpacityOpen: (open: boolean) => void;
+  toggleOpacityOpen: () => void;
+  setSettingsOpen: (open: boolean) => void;
+  toggleSettingsOpen: () => void;
+  setHudMode: (mode: HudMode) => Promise<void>;
+  syncHudModeFromEvent: (mode: HudMode) => void;
+  setAlwaysOnTop: (enabled: boolean) => Promise<void>;
+  syncAlwaysOnTopFromEvent: (enabled: boolean) => void;
+  setShowInTaskbar: (enabled: boolean) => Promise<void>;
+  setGhostMode: (enabled: boolean) => Promise<void>;
+  syncGhostModeFromEvent: (enabled: boolean) => void;
+  setAutostart: (enabled: boolean) => Promise<void>;
+  updateHotkeys: (
+    input: SettingsUpdateHotkeysInput,
+  ) => Promise<{ ok: boolean; warnings: string[]; error?: string }>;
+  syncHotkeysFromEvent: (dto: HotkeysDto) => void;
+  loadObsidianStatus: () => Promise<ObsidianSyncStatusDto | null>;
+  setObsidianVault: (
+    vaultDir: string | null,
+  ) => Promise<ObsidianSyncStatusDto | null>;
+  triggerObsidianSync: () => Promise<ObsidianSyncStatusDto | null>;
+  exportJson: (path: string) => Promise<SyncReportDto | null>;
+  importJson: (path: string) => Promise<SyncReportDto | null>;
+  exportMarkdown: (dir: string) => Promise<SyncReportDto | null>;
+  importMarkdown: (dir: string) => Promise<SyncReportDto | null>;
+  hideToTray: () => Promise<void>;
+  quitApp: () => Promise<void>;
+  openSwitcher: () => void;
+  closeSwitcher: (restoreFocus?: boolean) => Promise<void>;
+  addWarning: (msg: string) => void;
+  dismissWarning: (index: number) => void;
+  clearError: () => void;
+}
+
+export const useHudStore = create<HudStoreState>((set, get) => ({
+  initialized: false,
+  loading: false,
+  error: null,
+  settings: DEFAULT_SETTINGS,
+  projects: [],
+  activeTasks: [],
+  warnings: [],
+  undoToast: null,
+  selectedTaskId: null,
+  switcherOpen: false,
+  opacityOpen: false,
+  settingsOpen: false,
+  obsidianSyncStatus: null,
+
+  bootstrap: async () => {
+    set({ loading: true, error: null });
+    try {
+      const data = await ipc.hudBootstrap();
+      const clampedOpacity = clampOpacity(data.settings.opacity);
+      applyHudAlpha(clampedOpacity);
+
+      set({
+        initialized: true,
+        loading: false,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...data.settings,
+          opacity: clampedOpacity,
+        },
+        projects: data.projects,
+        activeTasks: data.activeTasks,
+        warnings: data.warnings,
+      });
+    } catch (err: unknown) {
+      set({
+        loading: false,
+        error: normalizeIpcError(err),
+      });
+    }
+  },
+
+  refreshFromExternalChange: async () => {
+    const seq = ++externalRefreshSeq;
+    try {
+      const data = await ipc.hudBootstrap();
+      if (seq !== externalRefreshSeq) {
+        return;
+      }
+      const clampedOpacity = clampOpacity(data.settings.opacity);
+      applyHudAlpha(clampedOpacity);
+
+      set((state) => ({
+        initialized: true,
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...data.settings,
+          opacity: clampedOpacity,
+        },
+        projects: data.projects,
+        activeTasks: data.activeTasks,
+        warnings: data.warnings,
+        selectedTaskId:
+          state.selectedTaskId &&
+          data.activeTasks.some((task) => task.id === state.selectedTaskId)
+            ? state.selectedTaskId
+            : null,
+      }));
+
+      if (get().settingsOpen || get().obsidianSyncStatus?.enabled) {
+        void get().loadObsidianStatus();
+      }
+    } catch {
+      // Quiet background refresh: ignore transient errors so active UI is not disrupted.
+    }
+  },
+
+  setActiveProject: async (id: string) => {
+    try {
+      const detail = await ipc.projectSetActive({ id });
+      set((state) => ({
+        error: null,
+        selectedTaskId: null,
+        settings: {
+          ...state.settings,
+          activeProjectId: detail.project.id,
+        },
+        projects: upsertProjectSummary(state.projects, detail.project),
+        activeTasks: detail.tasks,
+      }));
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+    }
+  },
+
+  createProject: async (name: string, color: string) => {
+    try {
+      const created = await ipc.projectCreate({ name, color });
+      set((state) => {
+        const shouldBecomeActive = state.settings.activeProjectId === null;
+        return {
+          error: null,
+          projects: upsertProjectSummary(state.projects, created),
+          settings: shouldBecomeActive
+            ? { ...state.settings, activeProjectId: created.id }
+            : state.settings,
+          activeTasks: shouldBecomeActive ? [] : state.activeTasks,
+        };
+      });
+      return created;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  updateProject: async (input: ProjectUpdateInput) => {
+    try {
+      const updated = await ipc.projectUpdate(input);
+      set((state) => ({
+        error: null,
+        projects: upsertProjectSummary(state.projects, updated),
+      }));
+      return updated;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  deleteProject: async (id: string) => {
+    try {
+      const result = await ipc.projectDelete({ id });
+      const prevToast = get().undoToast;
+      if (prevToast?.projectId === id) {
+        clearUndoTimer();
+      }
+
+      const nextActiveId = result.nextActiveId;
+      const prevActiveId = get().settings.activeProjectId;
+      const wasActive = prevActiveId === id;
+
+      set((state) => ({
+        error: null,
+        selectedTaskId:
+          wasActive || nextActiveId === null ? null : state.selectedTaskId,
+        projects: state.projects.filter((project) => project.id !== id),
+        settings: {
+          ...state.settings,
+          activeProjectId: nextActiveId,
+        },
+        activeTasks:
+          nextActiveId === null ? [] : wasActive ? [] : state.activeTasks,
+        undoToast: prevToast?.projectId === id ? null : state.undoToast,
+      }));
+
+      if (nextActiveId !== null && (wasActive || nextActiveId !== prevActiveId)) {
+        const detail = await ipc.projectSetActive({ id: nextActiveId });
+        set((state) => ({
+          settings: {
+            ...state.settings,
+            activeProjectId: detail.project.id,
+          },
+          projects: upsertProjectSummary(state.projects, detail.project),
+          activeTasks: detail.tasks,
+        }));
+      }
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+    }
+  },
+
+  updateContextNote: async (id: string, contextNote: string) => {
+    try {
+      const updated = await ipc.projectUpdateContext({ id, contextNote });
+      set((state) => ({
+        error: null,
+        projects: upsertProjectSummary(state.projects, updated),
+      }));
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+    }
+  },
+
+  createTask: async (title: string, projectId?: string, description?: string) => {
+    const targetProjectId = projectId ?? get().settings.activeProjectId;
+    if (!targetProjectId) {
+      set({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'No active project selected',
+        },
+      });
+      return null;
+    }
+
+    try {
+      const created = await ipc.taskCreate({
+        projectId: targetProjectId,
+        title,
+        description,
+      });
+
+      set((state) => {
+        if (targetProjectId === state.settings.activeProjectId) {
+          const nextTasks = [...state.activeTasks, created];
+          return {
+            error: null,
+            activeTasks: nextTasks,
+            projects: syncProjectSummaryFromTasks(
+              state.projects,
+              targetProjectId,
+              nextTasks,
+            ),
+          };
+        }
+
+        return {
+          error: null,
+          projects: state.projects.map((project) =>
+            project.id === targetProjectId
+              ? {
+                  ...project,
+                  openTaskCount: project.openTaskCount + 1,
+                  nextAction: project.nextAction ?? created,
+                  updatedAt: created.updatedAt,
+                }
+              : project,
+          ),
+        };
+      });
+
+      return created;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  updateTaskTitle: async (id: string, title: string) => {
+    try {
+      const updated = await ipc.taskUpdateTitle({ id, title });
+      set((state) => {
+        const isInActive = updated.projectId === state.settings.activeProjectId;
+        const nextTasks = isInActive
+          ? state.activeTasks.map((task) =>
+              task.id === updated.id ? updated : task,
+            )
+          : state.activeTasks;
+
+        const nextProjects = isInActive
+          ? syncProjectSummaryFromTasks(
+              state.projects,
+              updated.projectId,
+              nextTasks,
+            )
+          : state.projects.map((project) =>
+              project.id === updated.projectId &&
+              project.nextAction?.id === updated.id
+                ? {
+                    ...project,
+                    nextAction: updated,
+                    updatedAt: updated.updatedAt,
+                  }
+                : project,
+            );
+
+        const nextToast =
+          state.undoToast?.taskId === updated.id
+            ? { ...state.undoToast, title: updated.title }
+            : state.undoToast;
+
+        return {
+          error: null,
+          activeTasks: nextTasks,
+          projects: nextProjects,
+          undoToast: nextToast,
+        };
+      });
+      return updated;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  updateTaskDetails: async (input: TaskUpdateDetailsInput) => {
+    try {
+      const updated = await ipc.taskUpdateDetails(input);
+      set((state) => {
+        const isInActive = updated.projectId === state.settings.activeProjectId;
+        const nextTasks = isInActive
+          ? state.activeTasks.map((task) =>
+              task.id === updated.id ? updated : task,
+            )
+          : state.activeTasks;
+
+        const nextProjects = isInActive
+          ? syncProjectSummaryFromTasks(
+              state.projects,
+              updated.projectId,
+              nextTasks,
+            )
+          : state.projects.map((project) =>
+              project.id === updated.projectId &&
+              project.nextAction?.id === updated.id
+                ? {
+                    ...project,
+                    nextAction: updated,
+                    updatedAt: updated.updatedAt,
+                  }
+                : project,
+            );
+
+        const nextToast =
+          state.undoToast?.taskId === updated.id
+            ? { ...state.undoToast, title: updated.title }
+            : state.undoToast;
+
+        return {
+          error: null,
+          activeTasks: nextTasks,
+          projects: nextProjects,
+          undoToast: nextToast,
+        };
+      });
+      return updated;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  openTaskDetail: (taskId: string) => {
+    set({
+      selectedTaskId: taskId,
+      opacityOpen: false,
+      settingsOpen: false,
+    });
+  },
+
+  closeTaskDetail: () => {
+    set({ selectedTaskId: null });
+  },
+
+  toggleTaskDone: async (id: string, isDone: boolean) => {
+    const previousTask = get().activeTasks.find((task) => task.id === id);
+
+    try {
+      const result = await ipc.taskToggleDone({ id, isDone });
+      const updatedTask = result.tasks.find((task) => task.id === id);
+
+      let nextToast = get().undoToast;
+
+      if (isDone) {
+        clearUndoTimer();
+        const expiresAt = Date.now() + HUD_TIMINGS.UNDO_DURATION_MS;
+        const title = updatedTask?.title ?? previousTask?.title ?? '';
+
+        nextToast = {
+          projectId: result.project.id,
+          taskId: id,
+          title,
+          previousWasPinned: result.previousWasPinned,
+          expiresAt,
+        };
+
+        undoTimerId = setTimeout(() => {
+          const current = get().undoToast;
+          if (
+            current !== null &&
+            current.taskId === id &&
+            current.expiresAt === expiresAt
+          ) {
+            undoTimerId = null;
+            set({ undoToast: null });
+          }
+        }, HUD_TIMINGS.UNDO_DURATION_MS);
+      } else if (nextToast?.taskId === id) {
+        clearUndoTimer();
+        nextToast = null;
+      }
+
+      set((state) => ({
+        error: null,
+        projects: upsertProjectSummary(state.projects, result.project),
+        activeTasks:
+          result.project.id === state.settings.activeProjectId
+            ? result.tasks
+            : state.activeTasks,
+        undoToast: nextToast,
+      }));
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+    }
+  },
+
+  undoLastComplete: async () => {
+    const toast = get().undoToast;
+    if (!toast) {
+      return;
+    }
+
+    clearUndoTimer();
+    set({ undoToast: null });
+
+    try {
+      const result = await ipc.taskToggleDone({
+        id: toast.taskId,
+        isDone: false,
+        restorePinned: toast.previousWasPinned,
+      });
+
+      set((state) => ({
+        error: null,
+        projects: upsertProjectSummary(state.projects, result.project),
+        activeTasks:
+          result.project.id === state.settings.activeProjectId
+            ? result.tasks
+            : state.activeTasks,
+      }));
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+    }
+  },
+
+  dismissUndoToast: () => {
+    clearUndoTimer();
+    set({ undoToast: null });
+  },
+
+  pinTaskAsNext: async (id: string) => {
+    const fallbackProjectId =
+      get().activeTasks.find((task) => task.id === id)?.projectId ??
+      get().settings.activeProjectId;
+
+    try {
+      const updatedTasks = await ipc.taskPinAsNext({ id });
+      const projectId = updatedTasks[0]?.projectId ?? fallbackProjectId;
+
+      set((state) => ({
+        error: null,
+        activeTasks:
+          projectId === state.settings.activeProjectId
+            ? updatedTasks
+            : state.activeTasks,
+        projects: projectId
+          ? syncProjectSummaryFromTasks(state.projects, projectId, updatedTasks)
+          : state.projects,
+      }));
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+    }
+  },
+
+  deleteTask: async (id: string) => {
+    const targetProjectId =
+      get().activeTasks.find((task) => task.id === id)?.projectId ??
+      get().settings.activeProjectId;
+
+    try {
+      const updatedTasks = await ipc.taskDelete({ id });
+      const prevToast = get().undoToast;
+      if (prevToast?.taskId === id) {
+        clearUndoTimer();
+      }
+
+      set((state) => ({
+        error: null,
+        selectedTaskId:
+          state.selectedTaskId === id ? null : state.selectedTaskId,
+        activeTasks:
+          targetProjectId === state.settings.activeProjectId
+            ? updatedTasks
+            : state.activeTasks,
+        projects: targetProjectId
+          ? syncProjectSummaryFromTasks(
+              state.projects,
+              targetProjectId,
+              updatedTasks,
+            )
+          : state.projects,
+        undoToast: prevToast?.taskId === id ? null : state.undoToast,
+      }));
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+    }
+  },
+
+  reorderTasks: async (orderedIds: string[]) => {
+    const activeProjectId = get().settings.activeProjectId;
+    if (!activeProjectId) {
+      return;
+    }
+
+    const prevTasks = get().activeTasks;
+    const prevProjects = get().projects;
+
+    const taskById = new Map<string, TaskDto>();
+    for (const task of prevTasks) {
+      taskById.set(task.id, task);
+    }
+
+    const reorderedOpen: TaskDto[] = [];
+    const seenIds = new Set<string>();
+    orderedIds.forEach((taskId, index) => {
+      const existing = taskById.get(taskId);
+      if (existing && !existing.isDone) {
+        seenIds.add(taskId);
+        reorderedOpen.push({
+          ...existing,
+          sortOrder: index * 100,
+        });
+      }
+    });
+
+    const remainingOpen = prevTasks.filter(
+      (task) => !task.isDone && !seenIds.has(task.id),
+    );
+    const doneTasks = prevTasks.filter((task) => task.isDone);
+    const optimisticTasks = [...reorderedOpen, ...remainingOpen, ...doneTasks];
+
+    set((state) => ({
+      error: null,
+      activeTasks: optimisticTasks,
+      projects: syncProjectSummaryFromTasks(
+        state.projects,
+        activeProjectId,
+        optimisticTasks,
+      ),
+    }));
+
+    try {
+      const confirmedTasks = await ipc.taskReorder({
+        projectId: activeProjectId,
+        orderedIds,
+      });
+
+      set((state) => {
+        if (state.settings.activeProjectId !== activeProjectId) {
+          return {
+            projects: syncProjectSummaryFromTasks(
+              state.projects,
+              activeProjectId,
+              confirmedTasks,
+            ),
+          };
+        }
+        return {
+          activeTasks: confirmedTasks,
+          projects: syncProjectSummaryFromTasks(
+            state.projects,
+            activeProjectId,
+            confirmedTasks,
+          ),
+        };
+      });
+    } catch (err: unknown) {
+      set({
+        activeTasks: prevTasks,
+        projects: prevProjects,
+        error: normalizeIpcError(err),
+      });
+    }
+  },
+
+  setOpacity: async (opacity: number) => {
+    const clamped = clampOpacity(opacity);
+    const seq = ++opacityRequestSeq;
+
+    applyHudAlpha(clamped);
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        opacity: clamped,
+      },
+    }));
+
+    try {
+      const persisted = await ipc.settingsUpdateOpacity({ opacity: clamped });
+      if (seq === opacityRequestSeq) {
+        const finalOpacity = clampOpacity(persisted);
+        applyHudAlpha(finalOpacity);
+        set((state) => ({
+          settings: {
+            ...state.settings,
+            opacity: finalOpacity,
+          },
+        }));
+      }
+    } catch (err: unknown) {
+      if (seq === opacityRequestSeq) {
+        set({ error: normalizeIpcError(err) });
+      }
+    }
+  },
+
+  setOpacityOpen: (open: boolean) => {
+    set((state) => ({
+      opacityOpen: open,
+      settingsOpen: open ? false : state.settingsOpen,
+    }));
+  },
+
+  toggleOpacityOpen: () => {
+    set((state) => {
+      const next = !state.opacityOpen;
+      return {
+        opacityOpen: next,
+        settingsOpen: next ? false : state.settingsOpen,
+      };
+    });
+  },
+
+  setSettingsOpen: (open: boolean) => {
+    set((state) => ({
+      settingsOpen: open,
+      opacityOpen: open ? false : state.opacityOpen,
+    }));
+  },
+
+  toggleSettingsOpen: () => {
+    set((state) => {
+      const next = !state.settingsOpen;
+      return {
+        settingsOpen: next,
+        opacityOpen: next ? false : state.opacityOpen,
+      };
+    });
+  },
+
+  setHudMode: async (mode: HudMode) => {
+    const prevMode = get().settings.hudMode;
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        hudMode: mode,
+      },
+      selectedTaskId: mode === 'pill' ? null : state.selectedTaskId,
+      opacityOpen: mode === 'pill' ? false : state.opacityOpen,
+      settingsOpen: mode === 'pill' ? false : state.settingsOpen,
+    }));
+
+    try {
+      const confirmedMode = await ipc.windowSetMode({ mode });
+      set((state) => ({
+        error: null,
+        settings: {
+          ...state.settings,
+          hudMode: confirmedMode,
+        },
+      }));
+    } catch (err: unknown) {
+      set((state) => ({
+        settings: {
+          ...state.settings,
+          hudMode: prevMode,
+        },
+        error: normalizeIpcError(err),
+      }));
+    }
+  },
+
+  syncHudModeFromEvent: (mode: HudMode) => {
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        hudMode: mode,
+      },
+      selectedTaskId: mode === 'pill' ? null : state.selectedTaskId,
+      opacityOpen: mode === 'pill' ? false : state.opacityOpen,
+      settingsOpen: mode === 'pill' ? false : state.settingsOpen,
+    }));
+  },
+
+  setAlwaysOnTop: async (enabled: boolean) => {
+    const prev = get().settings.alwaysOnTop;
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        alwaysOnTop: enabled,
+      },
+    }));
+
+    try {
+      const confirmed = await ipc.windowSetAlwaysOnTop({ enabled });
+      set((state) => ({
+        error: null,
+        settings: {
+          ...state.settings,
+          alwaysOnTop: confirmed,
+        },
+      }));
+    } catch (err: unknown) {
+      set((state) => ({
+        settings: {
+          ...state.settings,
+          alwaysOnTop: prev,
+        },
+        error: normalizeIpcError(err),
+      }));
+    }
+  },
+
+  syncAlwaysOnTopFromEvent: (enabled: boolean) => {
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        alwaysOnTop: enabled,
+      },
+    }));
+  },
+
+  setShowInTaskbar: async (enabled: boolean) => {
+    const prev = get().settings.showInTaskbar;
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        showInTaskbar: enabled,
+      },
+    }));
+
+    try {
+      const confirmed = await ipc.windowSetShowInTaskbar({ enabled });
+      set((state) => ({
+        error: null,
+        settings: {
+          ...state.settings,
+          showInTaskbar: confirmed,
+        },
+      }));
+    } catch (err: unknown) {
+      set((state) => ({
+        settings: {
+          ...state.settings,
+          showInTaskbar: prev,
+        },
+        error: normalizeIpcError(err),
+      }));
+    }
+  },
+
+  setGhostMode: async (enabled: boolean) => {
+    const prev = get().settings.ghostMode;
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        ghostMode: enabled,
+      },
+      opacityOpen: enabled ? false : state.opacityOpen,
+      settingsOpen: enabled ? false : state.settingsOpen,
+    }));
+
+    try {
+      const confirmed = await ipc.windowSetGhostMode({ enabled });
+      set((state) => ({
+        error: null,
+        settings: {
+          ...state.settings,
+          ghostMode: confirmed,
+        },
+        opacityOpen: confirmed ? false : state.opacityOpen,
+        settingsOpen: confirmed ? false : state.settingsOpen,
+      }));
+    } catch (err: unknown) {
+      set((state) => ({
+        settings: {
+          ...state.settings,
+          ghostMode: prev,
+        },
+        error: normalizeIpcError(err),
+      }));
+    }
+  },
+
+  syncGhostModeFromEvent: (enabled: boolean) => {
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        ghostMode: enabled,
+      },
+      opacityOpen: enabled ? false : state.opacityOpen,
+      settingsOpen: enabled ? false : state.settingsOpen,
+    }));
+  },
+
+  setAutostart: async (enabled: boolean) => {
+    const prev = get().settings.autostartEnabled;
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        autostartEnabled: enabled,
+      },
+    }));
+
+    try {
+      const confirmed = await ipc.settingsSetAutostart({ enabled });
+      set((state) => ({
+        error: null,
+        settings: {
+          ...state.settings,
+          autostartEnabled: confirmed,
+        },
+      }));
+    } catch (err: unknown) {
+      set((state) => ({
+        settings: {
+          ...state.settings,
+          autostartEnabled: prev,
+        },
+        error: normalizeIpcError(err),
+      }));
+    }
+  },
+
+  updateHotkeys: async (input: SettingsUpdateHotkeysInput) => {
+    try {
+      const warnings = await ipc.settingsUpdateHotkeys(input);
+      set((state) => ({
+        error: null,
+        settings: {
+          ...state.settings,
+          hotkeyToggle: input.hotkeyToggle,
+          hotkeySwitcher: input.hotkeySwitcher,
+          hotkeyGhost: input.hotkeyGhost,
+        },
+        warnings,
+      }));
+      return { ok: true, warnings };
+    } catch (err: unknown) {
+      const normalized = normalizeIpcError(err);
+      set({ error: normalized });
+      return { ok: false, warnings: [], error: normalized.message };
+    }
+  },
+
+  syncHotkeysFromEvent: (dto: HotkeysDto) => {
+    set((state) => ({
+      settings: {
+        ...state.settings,
+        hotkeyToggle: dto.hotkeyToggle,
+        hotkeySwitcher: dto.hotkeySwitcher,
+        hotkeyGhost: dto.hotkeyGhost,
+      },
+    }));
+  },
+
+  loadObsidianStatus: async () => {
+    try {
+      const status = await ipc.syncGetObsidianStatus();
+      set((state) => ({
+        obsidianSyncStatus: status,
+        settings: {
+          ...state.settings,
+          obsidianVaultDir: status.vaultDir,
+        },
+      }));
+      return status;
+    } catch {
+      // Quiet status fetch when backend bridge is unavailable
+      return null;
+    }
+  },
+
+  setObsidianVault: async (vaultDir: string | null) => {
+    set({ error: null });
+    const normalizedVault = vaultDir?.trim() ? vaultDir.trim() : null;
+    try {
+      const status = await ipc.syncSetObsidianVault({
+        vaultDir: normalizedVault,
+      });
+      set((state) => ({
+        error: null,
+        obsidianSyncStatus: status,
+        settings: {
+          ...state.settings,
+          obsidianVaultDir: status.vaultDir,
+        },
+      }));
+      if (status.enabled) {
+        await get().refreshFromExternalChange();
+      }
+      return status;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  triggerObsidianSync: async () => {
+    set({ error: null });
+    try {
+      const status = await ipc.syncTriggerNow();
+      set((state) => ({
+        error: null,
+        obsidianSyncStatus: status,
+        settings: {
+          ...state.settings,
+          obsidianVaultDir: status.vaultDir,
+        },
+      }));
+      await get().refreshFromExternalChange();
+      return status;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  exportJson: async (path: string) => {
+    set({ error: null });
+    try {
+      const report = await ipc.syncExportJson({ path });
+      set({ error: null });
+      return report;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  importJson: async (path: string) => {
+    set({ error: null });
+    try {
+      const report = await ipc.syncImportJson({ path });
+      set({ error: null });
+      await get().refreshFromExternalChange();
+      return report;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  exportMarkdown: async (dir: string) => {
+    set({ error: null });
+    try {
+      const report = await ipc.syncExportMarkdown({ dir });
+      set({ error: null });
+      return report;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  importMarkdown: async (dir: string) => {
+    set({ error: null });
+    try {
+      const report = await ipc.syncImportMarkdown({ dir });
+      set({ error: null });
+      await get().refreshFromExternalChange();
+      return report;
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+      return null;
+    }
+  },
+
+  hideToTray: async () => {
+    set({
+      selectedTaskId: null,
+      opacityOpen: false,
+      settingsOpen: false,
+      switcherOpen: false,
+    });
+    try {
+      await ipc.windowHideToTray();
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+    }
+  },
+
+  quitApp: async () => {
+    set({
+      selectedTaskId: null,
+      opacityOpen: false,
+      settingsOpen: false,
+      switcherOpen: false,
+    });
+    try {
+      await ipc.appQuit();
+    } catch (err: unknown) {
+      set({ error: normalizeIpcError(err) });
+    }
+  },
+
+  openSwitcher: () => {
+    set({
+      switcherOpen: true,
+      selectedTaskId: null,
+      opacityOpen: false,
+      settingsOpen: false,
+    });
+  },
+
+  closeSwitcher: async (restoreFocus = false) => {
+    set({ switcherOpen: false });
+    if (restoreFocus) {
+      try {
+        await ipc.windowRestorePrevFocus();
+      } catch {
+        // Previous foreground window may have closed; ignore safely.
+      }
+    }
+  },
+
+  addWarning: (msg: string) => {
+    const trimmed = msg.trim();
+    if (!trimmed) {
+      return;
+    }
+    set((state) => {
+      if (state.warnings.includes(trimmed)) {
+        return state;
+      }
+      return { warnings: [...state.warnings, trimmed] };
+    });
+  },
+
+  dismissWarning: (index: number) => {
+    set((state) => ({
+      warnings: state.warnings.filter((_, idx) => idx !== index),
+    }));
+  },
+
+  clearError: () => {
+    set({ error: null });
+  },
+}));
+
+export function selectActiveProject(
+  state: HudStoreState,
+): ProjectSummaryDto | null {
+  const { activeProjectId } = state.settings;
+  if (!activeProjectId) {
+    return null;
+  }
+  return (
+    state.projects.find((project) => project.id === activeProjectId) ?? null
+  );
+}

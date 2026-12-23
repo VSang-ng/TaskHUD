@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+:root {
+  /* Tactical Obsidian HUD — Background-only Alpha */
+  --hud-rgb: 18, 20, 24;
+  --hud-alpha: 0.92;
+  --hud-bg: rgba(var(--hud-rgb), var(--hud-alpha));
+
+  /* Borders (1px crisp contrast on dark IDE backgrounds) */
+  --hud-border: rgba(255, 255, 255, 0.11);
+  --hud-border-strong: rgba(255, 255, 255, 0.18);
+  --hud-border-subtle: rgba(255, 255, 255, 0.07);
+
+  /* Surfaces */
+  --surface-elevated: rgba(26, 30, 36, var(--hud-alpha));
+  --surface-elevated-solid: #1a1e24;
+  --surface-context: rgba(20, 23, 28, var(--hud-alpha));
+  --surface-context-solid: #14171c;
+  --surface-footer: rgba(10, 12, 16, calc(var(--hud-alpha) * 0.72));
+  --surface-hover: rgba(255, 255, 255, 0.055);
+  --surface-active: rgba(255, 255, 255, 0.09);
+
+  /* Typography — always 100% opaque regardless of --hud-alpha */
+  --text-primary: #f1f5f9;
+  --text-secondary: #8b949e;
+  --text-muted: #5f6876;
+
+  /* Accents — Signal Amber reserved strictly for Next Action */
+  --amber: #f59e0b;
+  --amber-light: #fbbf24;
+  --amber-dim: rgba(245, 158, 11, 0.14);
+  --amber-border: rgba(245, 158, 11, 0.34);
+
+  /* Status & Project Dot Palette */
+  --emerald: #10b981;
+  --sky: #38bdf8;
+  --slate: #64748b;
+  --danger: #fca5a5;
+
+  /* Native Windows 11 Font Stack */
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
+}
+
+@theme {
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
+  --color-obsidian: #121418;
+  --color-amber-signal: #f59e0b;
+  --color-emerald-ok: #10b981;
+  --color-sky-accent: #38bdf8;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  user-select: none;
+}
+
+/* Primary HUD shell — strictly background-only alpha (text/icons remain 100% crisp) */
+.hud-shell {
+  background-color: rgba(var(--hud-rgb), var(--hud-alpha));
+  border: 1px solid var(--hud-border);
+  border-radius: 10px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+.hud-shell.hud-shell-ghost {
+  border-style: dashed;
+  border-color: rgba(251, 191, 36, 0.55);
+}
+
+.hud-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Allow text selection inside form inputs and editable context notes */
+input,
+textarea,
+[contenteditable='true'] {
+  user-select: text;
+}
+
+/* Hairline Scrollbars (Obsidian-minimal) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.28);
+}
+
+/* Clean focus outline for keyboard navigation (Quick Switcher & controls) */
+:focus-visible {
+  outline: 1px solid var(--amber-border);
+  outline-offset: -1px;
+}

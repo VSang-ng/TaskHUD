@@ -1,0 +1,76 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in TaskHUD
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill in the details below so we can reproduce and fix it quickly.
+
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows version
+      description: Your Windows edition and build (run `winver` to check).
+      placeholder: "e.g., Windows 11 24H2 (OS Build 26100)"
+    validations:
+      required: true
+
+  - type: input
+    id: taskhud-version
+    attributes:
+      label: TaskHUD version
+      description: Version of TaskHUD Desktop, `hud` CLI, or `taskhud-mcp`.
+      placeholder: "e.g., 1.4.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Desktop HUD (Tauri app)
+        - Companion CLI (hud)
+        - MCP Server (taskhud-mcp)
+        - Windows Installer / Autostart
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Clear, numbered steps to trigger the issue.
+      placeholder: |
+        1. Open TaskHUD with Ctrl+Alt+Space
+        2. Click ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, error output, or screenshots
+      description: Paste relevant console output, CLI errors, or drag-and-drop screenshots. Please redact any private paths or personal data.
+    validations:
+      required: false

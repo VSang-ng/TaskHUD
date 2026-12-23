@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose an improvement while keeping TaskHUD fast and minimal
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        TaskHUD is designed as a compact, low-friction 400px floating HUD for multi-project context switching.
+        Please describe the workflow pain point first so we can design the simplest solution that fits the HUD.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or context-switching pain
+      description: What slows you down or makes you lose focus today?
+      placeholder: "When switching between multiple repositories or AI coding sessions, I struggle to..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed-ux
+    attributes:
+      label: Proposed UX (keeping the 400px HUD minimal)
+      description: How should this look or behave without bloating the 400px window or adding unnecessary chrome?
+      placeholder: "Describe the interaction, shortcut, CLI command, or MCP tool..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other workarounds, existing features, or approaches you considered.
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Mockups, examples, or related links (optional).
+    validations:
+      required: false

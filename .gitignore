@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Frontend build outputs
+dist/
+dist-ssr/
+
+# Rust / Tauri build outputs
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Local SQLite database & backups
+*.db
+*.db-wal
+*.db-shm
+*.bak.*
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS / Editor artifacts
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# Local-only design docs & test suites (kept locally, excluded from public Git)
+docs/*.md
+docs/ui-prototype.html
+vitest.config.ts
+src/test/
+src/**/*.test.ts
+src/**/*.test.tsx
+crates/*/tests/
