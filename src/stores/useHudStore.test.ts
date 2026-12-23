@@ -560,4 +560,250 @@ describe('useHudStore', () => {
       '0.78',
     );
   });
+
+  it('setActiveProject() ignores out-of-order slower A response after switching A -> B', async () => {
+    const taskA = makeTask({ id: 'task-a', projectId: 'proj-a', title: 'Task A' });
+    const taskB = makeTask({ id: 'task-b', projectId: 'proj-b', title: 'Task B' });
+    const projA = makeProject({ id: 'proj-a', name: 'Project A', openTaskCount: 1, nextAction: taskA });
+    const projB = makeProject({ id: 'proj-b', name: 'Project B', openTaskCount: 1, nextAction: taskB });
+
+    useHudStore.setState({
+      settings: makeSettings({ activeProjectId: 'proj-0' }),
+      projects: [projA, projB],
+      activeTasks: [],
+    });
+
+    let resolveA!: (value: { project: ProjectSummaryDto; tasks: TaskDto[] }) => void;
+    let resolveB!: (value: { project: ProjectSummaryDto; tasks: TaskDto[] }) => void;
+    const deferredA = new Promise<{ project: ProjectSummaryDto; tasks: TaskDto[] }>((resolve) => {
+      resolveA = resolve;
+    });
+    const deferredB = new Promise<{ project: ProjectSummaryDto; tasks: TaskDto[] }>((resolve) => {
+      resolveB = resolve;
+    });
+
+    vi.mocked(ipc.projectSetActive)
+      .mockReturnValueOnce(deferredA)
+      .mockReturnValueOnce(deferredB);
+
+    const switchA = useHudStore.getState().setActiveProject('proj-a');
+    const switchB = useHudStore.getState().setActiveProject('proj-b');
+
+    resolveB({ project: projB, tasks: [taskB] });
+    await switchB;
+    expect(useHudStore.getState().settings.activeProjectId).toBe('proj-b');
+    expect(useHudStore.getState().activeTasks).toEqual([taskB]);
+
+    // Stale A settles late -> must NOT overwrite B
+    resolveA({ project: projA, tasks: [taskA] });
+    await switchA;
+
+    expect(useHudStore.getState().settings.activeProjectId).toBe('proj-b');
+    expect(useHudStore.getState().activeTasks).toEqual([taskB]);
+  });
+
+  it('reorderTasks() failure after switching to project B does not clobber B tasks or unrelated projects', async () => {
+    const a1 = makeTask({ id: 'a1', projectId: 'proj-a', title: 'A1', sortOrder: 0 });
+    const a2 = makeTask({ id: 'a2', projectId: 'proj-a', title: 'A2', sortOrder: 100 });
+    const b1 = makeTask({ id: 'b1', projectId: 'proj-b', title: 'B1', sortOrder: 0 });
+
+    const projA = makeProject({
+      id: 'proj-a',
+      name: 'Project A',
+      openTaskCount: 2,
+      nextAction: a1,
+    });
+    const projB = makeProject({
+      id: 'proj-b',
+      name: 'Project B',
+      openTaskCount: 1,
+      nextAction: b1,
+    });
+    const projBUpdated = makeProject({
+      id: 'proj-b',
+      name: 'Project B Updated',
+      contextNote: 'Fresh note on B',
+      openTaskCount: 1,
+      nextAction: b1,
+    });
+
+    useHudStore.setState({
+      settings: makeSettings({ activeProjectId: 'proj-a' }),
+      projects: [projA, projB],
+      activeTasks: [a1, a2],
+    });
+
+    let rejectReorder!: (reason?: unknown) => void;
+    const deferredReorder = new Promise<TaskDto[]>((_resolve, reject) => {
+      rejectReorder = reject;
+    });
+    vi.mocked(ipc.taskReorder).mockReturnValueOnce(deferredReorder);
+    vi.mocked(ipc.projectSetActive).mockResolvedValueOnce({
+      project: projBUpdated,
+      tasks: [b1],
+    });
+
+    const reorderPromise = useHudStore.getState().reorderTasks(['a2', 'a1']);
+    expect(useHudStore.getState().projects[0]?.nextAction?.id).toBe('a2');
+
+    // User switches to project B while project A reorder is still in flight
+    await useHudStore.getState().setActiveProject('proj-b');
+    expect(useHudStore.getState().settings.activeProjectId).toBe('proj-b');
+    expect(useHudStore.getState().activeTasks).toEqual([b1]);
+
+    // Project A reorder fails
+    rejectReorder(new IpcError({ code: 'DB_ERROR', message: 'Reorder failed' }));
+    await reorderPromise;
+
+    const state = useHudStore.getState();
+    // Active tasks for project B must remain intact
+    expect(state.settings.activeProjectId).toBe('proj-b');
+    expect(state.activeTasks).toEqual([b1]);
+    // Unrelated project B summary must NOT be clobbered with pre-switch snapshot
+    expect(state.projects.find((p) => p.id === 'proj-b')).toEqual(projBUpdated);
+    // Affected project A summary rolls back to original nextAction
+    expect(state.projects.find((p) => p.id === 'proj-a')?.nextAction?.id).toBe('a1');
+    expect(state.error).toEqual({ code: 'DB_ERROR', message: 'Reorder failed' });
+  });
+
+  it('refreshFromExternalChange() drops stale snapshot when a local mutation overlaps and runs one coalesced follow-up refresh', async () => {
+    const initialTask = makeTask({ id: 't-init', title: 'Initial' });
+    const createdTask = makeTask({ id: 't-local', title: 'Local task' });
+    const syncedTask = makeTask({ id: 't-synced', title: 'Local + external' });
+
+    const projInitial = makeProject({ openTaskCount: 1, nextAction: initialTask });
+    const projSynced = makeProject({
+      openTaskCount: 2,
+      nextAction: createdTask,
+    });
+
+    useHudStore.setState({
+      initialized: true,
+      settings: makeSettings({ activeProjectId: 'proj-1' }),
+      projects: [projInitial],
+      activeTasks: [initialTask],
+    });
+
+    let resolveStaleRefresh!: (value: HudBootstrapDto) => void;
+    const staleRefreshPromise = new Promise<HudBootstrapDto>((resolve) => {
+      resolveStaleRefresh = resolve;
+    });
+
+    let resolveCreateTask!: (value: TaskDto) => void;
+    const createTaskPromise = new Promise<TaskDto>((resolve) => {
+      resolveCreateTask = resolve;
+    });
+
+    let resolveFollowUpRefresh!: (value: HudBootstrapDto) => void;
+    const followUpRefreshPromise = new Promise<HudBootstrapDto>((resolve) => {
+      resolveFollowUpRefresh = resolve;
+    });
+
+    vi.mocked(ipc.hudBootstrap)
+      .mockReturnValueOnce(staleRefreshPromise)
+      .mockReturnValueOnce(followUpRefreshPromise);
+    vi.mocked(ipc.taskCreate).mockReturnValueOnce(createTaskPromise);
+
+    // 1. Start external refresh before local mutation
+    const refresh1 = useHudStore.getState().refreshFromExternalChange();
+
+    // 2. Start local mutation while refresh1 is in flight
+    const createPromise = useHudStore.getState().createTask('Local task');
+
+    // 3. Stale refresh resolves while local mutation is still in flight -> dropped, coalesced
+    resolveStaleRefresh({
+      settings: makeSettings({ activeProjectId: 'proj-1' }),
+      projects: [projInitial],
+      activeTasks: [initialTask],
+      warnings: [],
+    });
+    await refresh1;
+
+    // Coalesced follow-up refresh must NOT have started while local mutation is still in flight
+    expect(ipc.hudBootstrap).toHaveBeenCalledTimes(1);
+
+    // 4. Local mutation finishes -> local state updated and single coalesced follow-up refresh starts
+    resolveCreateTask(createdTask);
+    await createPromise;
+
+    expect(useHudStore.getState().activeTasks.map((t) => t.id)).toEqual([
+      't-init',
+      't-local',
+    ]);
+    expect(ipc.hudBootstrap).toHaveBeenCalledTimes(2);
+
+    // 5. Coalesced follow-up refresh resolves and applies fresh combined snapshot
+    resolveFollowUpRefresh({
+      settings: makeSettings({ activeProjectId: 'proj-1' }),
+      projects: [projSynced],
+      activeTasks: [createdTask, syncedTask],
+      warnings: [],
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(useHudStore.getState().activeTasks).toEqual([
+      createdTask,
+      syncedTask,
+    ]);
+  });
+
+  it('undoLastComplete() restores undoToast when IPC fails', async () => {
+    vi.useFakeTimers();
+
+    const task = makeTask({ id: 'task-undo-fail', title: 'Fragile task', isDone: true });
+    const toast = {
+      projectId: 'proj-1',
+      taskId: 'task-undo-fail',
+      title: 'Fragile task',
+      previousWasPinned: true,
+      expiresAt: Date.now() + HUD_TIMINGS.UNDO_DURATION_MS,
+    };
+
+    useHudStore.setState({
+      settings: makeSettings({ activeProjectId: 'proj-1' }),
+      projects: [makeProject({ openTaskCount: 0, doneTaskCount: 1 })],
+      activeTasks: [task],
+      undoToast: toast,
+    });
+
+    vi.mocked(ipc.taskToggleDone).mockRejectedValueOnce(
+      new IpcError({ code: 'DB_ERROR', message: 'Undo failed' }),
+    );
+
+    await useHudStore.getState().undoLastComplete();
+
+    const state = useHudStore.getState();
+    expect(state.undoToast).not.toBeNull();
+    expect(state.undoToast?.taskId).toBe('task-undo-fail');
+    expect(state.undoToast?.previousWasPinned).toBe(true);
+    expect(state.undoToast?.title).toBe('Fragile task');
+    expect(state.error).toEqual({ code: 'DB_ERROR', message: 'Undo failed' });
+
+    // Restored toast still auto-dismisses after UNDO_DURATION_MS
+    vi.advanceTimersByTime(HUD_TIMINGS.UNDO_DURATION_MS);
+    expect(useHudStore.getState().undoToast).toBeNull();
+  });
+
+  it('setHudMode() ignores stale out-of-order response and error after newer toggle', async () => {
+    let rejectFirst!: (reason?: unknown) => void;
+    const firstPromise = new Promise<'pill' | 'expanded'>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    vi.mocked(ipc.windowSetMode)
+      .mockReturnValueOnce(firstPromise)
+      .mockResolvedValueOnce('expanded');
+
+    const p1 = useHudStore.getState().setHudMode('pill');
+    const p2 = useHudStore.getState().setHudMode('expanded');
+
+    await p2;
+    expect(useHudStore.getState().settings.hudMode).toBe('expanded');
+
+    rejectFirst(new IpcError({ code: 'WINDOW_ERROR', message: 'Stale error' }));
+    await p1;
+
+    expect(useHudStore.getState().settings.hudMode).toBe('expanded');
+    expect(useHudStore.getState().error).toBeNull();
+  });
 });

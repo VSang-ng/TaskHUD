@@ -35,6 +35,17 @@ const DEFAULT_SETTINGS: HudSettingsDto = {
 let undoTimerId: ReturnType<typeof setTimeout> | null = null;
 let opacityRequestSeq = 0;
 let externalRefreshSeq = 0;
+let activeProjectSeq = 0;
+let reorderSeq = 0;
+let hudModeSeq = 0;
+let alwaysOnTopSeq = 0;
+let showInTaskbarSeq = 0;
+let ghostModeSeq = 0;
+let autostartSeq = 0;
+
+let mutationEpoch = 0;
+let inFlightMutations = 0;
+let pendingExternalRefresh = false;
 
 function clearUndoTimer(): void {
   if (undoTimerId !== null) {
@@ -195,7 +206,36 @@ export interface HudStoreState {
   clearError: () => void;
 }
 
-export const useHudStore = create<HudStoreState>((set, get) => ({
+export const useHudStore = create<HudStoreState>((set, get) => {
+  const runLocalMutation = async <T>(
+    fn: () => Promise<T>,
+    options?: { deferCoalescedRefresh?: boolean },
+  ): Promise<T> => {
+    mutationEpoch += 1;
+    inFlightMutations += 1;
+    try {
+      return await fn();
+    } finally {
+      inFlightMutations = Math.max(0, inFlightMutations - 1);
+      if (
+        !options?.deferCoalescedRefresh &&
+        inFlightMutations === 0 &&
+        pendingExternalRefresh
+      ) {
+        pendingExternalRefresh = false;
+        void get().refreshFromExternalChange();
+      }
+    }
+  };
+
+  const flushDeferredExternalRefresh = (): void => {
+    if (inFlightMutations === 0 && pendingExternalRefresh) {
+      pendingExternalRefresh = false;
+      void get().refreshFromExternalChange();
+    }
+  };
+
+  return {
   initialized: false,
   loading: false,
   error: null,
@@ -211,6 +251,7 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
   obsidianSyncStatus: null,
 
   bootstrap: async () => {
+    externalRefreshSeq += 1;
     set({ loading: true, error: null });
     try {
       const data = await ipc.hudBootstrap();
@@ -239,11 +280,28 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
 
   refreshFromExternalChange: async () => {
     const seq = ++externalRefreshSeq;
+    if (inFlightMutations > 0) {
+      pendingExternalRefresh = true;
+      return;
+    }
+
+    pendingExternalRefresh = false;
+    const startEpoch = mutationEpoch;
+
     try {
       const data = await ipc.hudBootstrap();
       if (seq !== externalRefreshSeq) {
         return;
       }
+      if (mutationEpoch !== startEpoch || inFlightMutations > 0) {
+        if (inFlightMutations > 0) {
+          pendingExternalRefresh = true;
+        } else {
+          void get().refreshFromExternalChange();
+        }
+        return;
+      }
+
       const clampedOpacity = clampOpacity(data.settings.opacity);
       applyHudAlpha(clampedOpacity);
 
@@ -273,87 +331,16 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
   },
 
   setActiveProject: async (id: string) => {
-    try {
-      const detail = await ipc.projectSetActive({ id });
-      set((state) => ({
-        error: null,
-        selectedTaskId: null,
-        settings: {
-          ...state.settings,
-          activeProjectId: detail.project.id,
-        },
-        projects: upsertProjectSummary(state.projects, detail.project),
-        activeTasks: detail.tasks,
-      }));
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-    }
-  },
-
-  createProject: async (name: string, color: string) => {
-    try {
-      const created = await ipc.projectCreate({ name, color });
-      set((state) => {
-        const shouldBecomeActive = state.settings.activeProjectId === null;
-        return {
-          error: null,
-          projects: upsertProjectSummary(state.projects, created),
-          settings: shouldBecomeActive
-            ? { ...state.settings, activeProjectId: created.id }
-            : state.settings,
-          activeTasks: shouldBecomeActive ? [] : state.activeTasks,
-        };
-      });
-      return created;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
-    }
-  },
-
-  updateProject: async (input: ProjectUpdateInput) => {
-    try {
-      const updated = await ipc.projectUpdate(input);
-      set((state) => ({
-        error: null,
-        projects: upsertProjectSummary(state.projects, updated),
-      }));
-      return updated;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
-    }
-  },
-
-  deleteProject: async (id: string) => {
-    try {
-      const result = await ipc.projectDelete({ id });
-      const prevToast = get().undoToast;
-      if (prevToast?.projectId === id) {
-        clearUndoTimer();
-      }
-
-      const nextActiveId = result.nextActiveId;
-      const prevActiveId = get().settings.activeProjectId;
-      const wasActive = prevActiveId === id;
-
-      set((state) => ({
-        error: null,
-        selectedTaskId:
-          wasActive || nextActiveId === null ? null : state.selectedTaskId,
-        projects: state.projects.filter((project) => project.id !== id),
-        settings: {
-          ...state.settings,
-          activeProjectId: nextActiveId,
-        },
-        activeTasks:
-          nextActiveId === null ? [] : wasActive ? [] : state.activeTasks,
-        undoToast: prevToast?.projectId === id ? null : state.undoToast,
-      }));
-
-      if (nextActiveId !== null && (wasActive || nextActiveId !== prevActiveId)) {
-        const detail = await ipc.projectSetActive({ id: nextActiveId });
+    const seq = ++activeProjectSeq;
+    await runLocalMutation(async () => {
+      try {
+        const detail = await ipc.projectSetActive({ id });
+        if (seq !== activeProjectSeq) {
+          return;
+        }
         set((state) => ({
+          error: null,
+          selectedTaskId: null,
           settings: {
             ...state.settings,
             activeProjectId: detail.project.id,
@@ -361,24 +348,123 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
           projects: upsertProjectSummary(state.projects, detail.project),
           activeTasks: detail.tasks,
         }));
+      } catch (err: unknown) {
+        if (seq === activeProjectSeq) {
+          set({ error: normalizeIpcError(err) });
+        }
       }
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-    }
+    });
+  },
+
+  createProject: async (name: string, color: string) => {
+    return runLocalMutation(async () => {
+      try {
+        const created = await ipc.projectCreate({ name, color });
+        set((state) => {
+          const shouldBecomeActive = state.settings.activeProjectId === null;
+          return {
+            error: null,
+            projects: upsertProjectSummary(state.projects, created),
+            settings: shouldBecomeActive
+              ? { ...state.settings, activeProjectId: created.id }
+              : state.settings,
+            activeTasks: shouldBecomeActive ? [] : state.activeTasks,
+          };
+        });
+        return created;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
+  },
+
+  updateProject: async (input: ProjectUpdateInput) => {
+    return runLocalMutation(async () => {
+      try {
+        const updated = await ipc.projectUpdate(input);
+        set((state) => ({
+          error: null,
+          projects: upsertProjectSummary(state.projects, updated),
+        }));
+        return updated;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
+  },
+
+  deleteProject: async (id: string) => {
+    const seq = ++activeProjectSeq;
+    await runLocalMutation(async () => {
+      try {
+        const result = await ipc.projectDelete({ id });
+        const prevToast = get().undoToast;
+        if (prevToast?.projectId === id) {
+          clearUndoTimer();
+        }
+
+        const nextActiveId = result.nextActiveId;
+        const prevActiveId = get().settings.activeProjectId;
+        const wasActive = prevActiveId === id;
+        const isLatestProjectSwitch = seq === activeProjectSeq;
+
+        set((state) => ({
+          error: null,
+          selectedTaskId:
+            wasActive || nextActiveId === null ? null : state.selectedTaskId,
+          projects: state.projects.filter((project) => project.id !== id),
+          settings:
+            isLatestProjectSwitch || wasActive || nextActiveId === null
+              ? {
+                  ...state.settings,
+                  activeProjectId: nextActiveId,
+                }
+              : state.settings,
+          activeTasks:
+            nextActiveId === null ? [] : wasActive ? [] : state.activeTasks,
+          undoToast: prevToast?.projectId === id ? null : state.undoToast,
+        }));
+
+        if (
+          isLatestProjectSwitch &&
+          nextActiveId !== null &&
+          (wasActive || nextActiveId !== prevActiveId)
+        ) {
+          const detail = await ipc.projectSetActive({ id: nextActiveId });
+          if (seq !== activeProjectSeq) {
+            return;
+          }
+          set((state) => ({
+            settings: {
+              ...state.settings,
+              activeProjectId: detail.project.id,
+            },
+            projects: upsertProjectSummary(state.projects, detail.project),
+            activeTasks: detail.tasks,
+          }));
+        }
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+      }
+    });
   },
 
   updateContextNote: async (id: string, contextNote: string) => {
-    try {
-      const updated = await ipc.projectUpdateContext({ id, contextNote });
-      set((state) => ({
-        error: null,
-        projects: upsertProjectSummary(state.projects, updated),
-      }));
-      return updated;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
-    }
+    return runLocalMutation(async () => {
+      try {
+        const updated = await ipc.projectUpdateContext({ id, contextNote });
+        set((state) => ({
+          error: null,
+          projects: upsertProjectSummary(state.projects, updated),
+        }));
+        return updated;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
   },
 
   createTask: async (title: string, projectId?: string, description?: string) => {
@@ -393,141 +479,149 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       return null;
     }
 
-    try {
-      const created = await ipc.taskCreate({
-        projectId: targetProjectId,
-        title,
-        description,
-      });
+    return runLocalMutation(async () => {
+      try {
+        const created = await ipc.taskCreate({
+          projectId: targetProjectId,
+          title,
+          description,
+        });
 
-      set((state) => {
-        if (targetProjectId === state.settings.activeProjectId) {
-          const nextTasks = [...state.activeTasks, created];
+        set((state) => {
+          if (targetProjectId === state.settings.activeProjectId) {
+            const nextTasks = [...state.activeTasks, created];
+            return {
+              error: null,
+              activeTasks: nextTasks,
+              projects: syncProjectSummaryFromTasks(
+                state.projects,
+                targetProjectId,
+                nextTasks,
+              ),
+            };
+          }
+
           return {
             error: null,
-            activeTasks: nextTasks,
-            projects: syncProjectSummaryFromTasks(
-              state.projects,
-              targetProjectId,
-              nextTasks,
+            projects: state.projects.map((project) =>
+              project.id === targetProjectId
+                ? {
+                    ...project,
+                    openTaskCount: project.openTaskCount + 1,
+                    nextAction: project.nextAction ?? created,
+                    updatedAt: created.updatedAt,
+                  }
+                : project,
             ),
           };
-        }
+        });
 
-        return {
-          error: null,
-          projects: state.projects.map((project) =>
-            project.id === targetProjectId
-              ? {
-                  ...project,
-                  openTaskCount: project.openTaskCount + 1,
-                  nextAction: project.nextAction ?? created,
-                  updatedAt: created.updatedAt,
-                }
-              : project,
-          ),
-        };
-      });
-
-      return created;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
-    }
+        return created;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
   },
 
   updateTaskTitle: async (id: string, title: string) => {
-    try {
-      const updated = await ipc.taskUpdateTitle({ id, title });
-      set((state) => {
-        const isInActive = updated.projectId === state.settings.activeProjectId;
-        const nextTasks = isInActive
-          ? state.activeTasks.map((task) =>
-              task.id === updated.id ? updated : task,
-            )
-          : state.activeTasks;
+    return runLocalMutation(async () => {
+      try {
+        const updated = await ipc.taskUpdateTitle({ id, title });
+        set((state) => {
+          const isInActive =
+            updated.projectId === state.settings.activeProjectId;
+          const nextTasks = isInActive
+            ? state.activeTasks.map((task) =>
+                task.id === updated.id ? updated : task,
+              )
+            : state.activeTasks;
 
-        const nextProjects = isInActive
-          ? syncProjectSummaryFromTasks(
-              state.projects,
-              updated.projectId,
-              nextTasks,
-            )
-          : state.projects.map((project) =>
-              project.id === updated.projectId &&
-              project.nextAction?.id === updated.id
-                ? {
-                    ...project,
-                    nextAction: updated,
-                    updatedAt: updated.updatedAt,
-                  }
-                : project,
-            );
+          const nextProjects = isInActive
+            ? syncProjectSummaryFromTasks(
+                state.projects,
+                updated.projectId,
+                nextTasks,
+              )
+            : state.projects.map((project) =>
+                project.id === updated.projectId &&
+                project.nextAction?.id === updated.id
+                  ? {
+                      ...project,
+                      nextAction: updated,
+                      updatedAt: updated.updatedAt,
+                    }
+                  : project,
+              );
 
-        const nextToast =
-          state.undoToast?.taskId === updated.id
-            ? { ...state.undoToast, title: updated.title }
-            : state.undoToast;
+          const nextToast =
+            state.undoToast?.taskId === updated.id
+              ? { ...state.undoToast, title: updated.title }
+              : state.undoToast;
 
-        return {
-          error: null,
-          activeTasks: nextTasks,
-          projects: nextProjects,
-          undoToast: nextToast,
-        };
-      });
-      return updated;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
-    }
+          return {
+            error: null,
+            activeTasks: nextTasks,
+            projects: nextProjects,
+            undoToast: nextToast,
+          };
+        });
+        return updated;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
   },
 
   updateTaskDetails: async (input: TaskUpdateDetailsInput) => {
-    try {
-      const updated = await ipc.taskUpdateDetails(input);
-      set((state) => {
-        const isInActive = updated.projectId === state.settings.activeProjectId;
-        const nextTasks = isInActive
-          ? state.activeTasks.map((task) =>
-              task.id === updated.id ? updated : task,
-            )
-          : state.activeTasks;
+    return runLocalMutation(async () => {
+      try {
+        const updated = await ipc.taskUpdateDetails(input);
+        set((state) => {
+          const isInActive =
+            updated.projectId === state.settings.activeProjectId;
+          const nextTasks = isInActive
+            ? state.activeTasks.map((task) =>
+                task.id === updated.id ? updated : task,
+              )
+            : state.activeTasks;
 
-        const nextProjects = isInActive
-          ? syncProjectSummaryFromTasks(
-              state.projects,
-              updated.projectId,
-              nextTasks,
-            )
-          : state.projects.map((project) =>
-              project.id === updated.projectId &&
-              project.nextAction?.id === updated.id
-                ? {
-                    ...project,
-                    nextAction: updated,
-                    updatedAt: updated.updatedAt,
-                  }
-                : project,
-            );
+          const nextProjects = isInActive
+            ? syncProjectSummaryFromTasks(
+                state.projects,
+                updated.projectId,
+                nextTasks,
+              )
+            : state.projects.map((project) =>
+                project.id === updated.projectId &&
+                project.nextAction?.id === updated.id
+                  ? {
+                      ...project,
+                      nextAction: updated,
+                      updatedAt: updated.updatedAt,
+                    }
+                  : project,
+              );
 
-        const nextToast =
-          state.undoToast?.taskId === updated.id
-            ? { ...state.undoToast, title: updated.title }
-            : state.undoToast;
+          const nextToast =
+            state.undoToast?.taskId === updated.id
+              ? { ...state.undoToast, title: updated.title }
+              : state.undoToast;
 
-        return {
-          error: null,
-          activeTasks: nextTasks,
-          projects: nextProjects,
-          undoToast: nextToast,
-        };
-      });
-      return updated;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
-    }
+          return {
+            error: null,
+            activeTasks: nextTasks,
+            projects: nextProjects,
+            undoToast: nextToast,
+          };
+        });
+        return updated;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
   },
 
   openTaskDetail: (taskId: string) => {
@@ -545,53 +639,55 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
   toggleTaskDone: async (id: string, isDone: boolean) => {
     const previousTask = get().activeTasks.find((task) => task.id === id);
 
-    try {
-      const result = await ipc.taskToggleDone({ id, isDone });
-      const updatedTask = result.tasks.find((task) => task.id === id);
+    await runLocalMutation(async () => {
+      try {
+        const result = await ipc.taskToggleDone({ id, isDone });
+        const updatedTask = result.tasks.find((task) => task.id === id);
 
-      let nextToast = get().undoToast;
+        let nextToast = get().undoToast;
 
-      if (isDone) {
-        clearUndoTimer();
-        const expiresAt = Date.now() + HUD_TIMINGS.UNDO_DURATION_MS;
-        const title = updatedTask?.title ?? previousTask?.title ?? '';
+        if (isDone) {
+          clearUndoTimer();
+          const expiresAt = Date.now() + HUD_TIMINGS.UNDO_DURATION_MS;
+          const title = updatedTask?.title ?? previousTask?.title ?? '';
 
-        nextToast = {
-          projectId: result.project.id,
-          taskId: id,
-          title,
-          previousWasPinned: result.previousWasPinned,
-          expiresAt,
-        };
+          nextToast = {
+            projectId: result.project.id,
+            taskId: id,
+            title,
+            previousWasPinned: result.previousWasPinned,
+            expiresAt,
+          };
 
-        undoTimerId = setTimeout(() => {
-          const current = get().undoToast;
-          if (
-            current !== null &&
-            current.taskId === id &&
-            current.expiresAt === expiresAt
-          ) {
-            undoTimerId = null;
-            set({ undoToast: null });
-          }
-        }, HUD_TIMINGS.UNDO_DURATION_MS);
-      } else if (nextToast?.taskId === id) {
-        clearUndoTimer();
-        nextToast = null;
+          undoTimerId = setTimeout(() => {
+            const current = get().undoToast;
+            if (
+              current !== null &&
+              current.taskId === id &&
+              current.expiresAt === expiresAt
+            ) {
+              undoTimerId = null;
+              set({ undoToast: null });
+            }
+          }, HUD_TIMINGS.UNDO_DURATION_MS);
+        } else if (nextToast?.taskId === id) {
+          clearUndoTimer();
+          nextToast = null;
+        }
+
+        set((state) => ({
+          error: null,
+          projects: upsertProjectSummary(state.projects, result.project),
+          activeTasks:
+            result.project.id === state.settings.activeProjectId
+              ? result.tasks
+              : state.activeTasks,
+          undoToast: nextToast,
+        }));
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
       }
-
-      set((state) => ({
-        error: null,
-        projects: upsertProjectSummary(state.projects, result.project),
-        activeTasks:
-          result.project.id === state.settings.activeProjectId
-            ? result.tasks
-            : state.activeTasks,
-        undoToast: nextToast,
-      }));
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-    }
+    });
   },
 
   undoLastComplete: async () => {
@@ -603,24 +699,51 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
     clearUndoTimer();
     set({ undoToast: null });
 
-    try {
-      const result = await ipc.taskToggleDone({
-        id: toast.taskId,
-        isDone: false,
-        restorePinned: toast.previousWasPinned,
-      });
+    await runLocalMutation(async () => {
+      try {
+        const result = await ipc.taskToggleDone({
+          id: toast.taskId,
+          isDone: false,
+          restorePinned: toast.previousWasPinned,
+        });
 
-      set((state) => ({
-        error: null,
-        projects: upsertProjectSummary(state.projects, result.project),
-        activeTasks:
-          result.project.id === state.settings.activeProjectId
-            ? result.tasks
-            : state.activeTasks,
-      }));
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-    }
+        set((state) => ({
+          error: null,
+          projects: upsertProjectSummary(state.projects, result.project),
+          activeTasks:
+            result.project.id === state.settings.activeProjectId
+              ? result.tasks
+              : state.activeTasks,
+        }));
+      } catch (err: unknown) {
+        const normalized = normalizeIpcError(err);
+        if (get().undoToast === null) {
+          clearUndoTimer();
+          const restoredExpiresAt = Date.now() + HUD_TIMINGS.UNDO_DURATION_MS;
+          const restoredToast: UndoToastState = {
+            ...toast,
+            expiresAt: restoredExpiresAt,
+          };
+          undoTimerId = setTimeout(() => {
+            const current = get().undoToast;
+            if (
+              current !== null &&
+              current.taskId === restoredToast.taskId &&
+              current.expiresAt === restoredExpiresAt
+            ) {
+              undoTimerId = null;
+              set({ undoToast: null });
+            }
+          }, HUD_TIMINGS.UNDO_DURATION_MS);
+          set({
+            undoToast: restoredToast,
+            error: normalized,
+          });
+        } else {
+          set({ error: normalized });
+        }
+      }
+    });
   },
 
   dismissUndoToast: () => {
@@ -633,23 +756,29 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       get().activeTasks.find((task) => task.id === id)?.projectId ??
       get().settings.activeProjectId;
 
-    try {
-      const updatedTasks = await ipc.taskPinAsNext({ id });
-      const projectId = updatedTasks[0]?.projectId ?? fallbackProjectId;
+    await runLocalMutation(async () => {
+      try {
+        const updatedTasks = await ipc.taskPinAsNext({ id });
+        const projectId = updatedTasks[0]?.projectId ?? fallbackProjectId;
 
-      set((state) => ({
-        error: null,
-        activeTasks:
-          projectId === state.settings.activeProjectId
-            ? updatedTasks
-            : state.activeTasks,
-        projects: projectId
-          ? syncProjectSummaryFromTasks(state.projects, projectId, updatedTasks)
-          : state.projects,
-      }));
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-    }
+        set((state) => ({
+          error: null,
+          activeTasks:
+            projectId === state.settings.activeProjectId
+              ? updatedTasks
+              : state.activeTasks,
+          projects: projectId
+            ? syncProjectSummaryFromTasks(
+                state.projects,
+                projectId,
+                updatedTasks,
+              )
+            : state.projects,
+        }));
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+      }
+    });
   },
 
   deleteTask: async (id: string) => {
@@ -657,33 +786,35 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       get().activeTasks.find((task) => task.id === id)?.projectId ??
       get().settings.activeProjectId;
 
-    try {
-      const updatedTasks = await ipc.taskDelete({ id });
-      const prevToast = get().undoToast;
-      if (prevToast?.taskId === id) {
-        clearUndoTimer();
-      }
+    await runLocalMutation(async () => {
+      try {
+        const updatedTasks = await ipc.taskDelete({ id });
+        const prevToast = get().undoToast;
+        if (prevToast?.taskId === id) {
+          clearUndoTimer();
+        }
 
-      set((state) => ({
-        error: null,
-        selectedTaskId:
-          state.selectedTaskId === id ? null : state.selectedTaskId,
-        activeTasks:
-          targetProjectId === state.settings.activeProjectId
-            ? updatedTasks
-            : state.activeTasks,
-        projects: targetProjectId
-          ? syncProjectSummaryFromTasks(
-              state.projects,
-              targetProjectId,
-              updatedTasks,
-            )
-          : state.projects,
-        undoToast: prevToast?.taskId === id ? null : state.undoToast,
-      }));
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-    }
+        set((state) => ({
+          error: null,
+          selectedTaskId:
+            state.selectedTaskId === id ? null : state.selectedTaskId,
+          activeTasks:
+            targetProjectId === state.settings.activeProjectId
+              ? updatedTasks
+              : state.activeTasks,
+          projects: targetProjectId
+            ? syncProjectSummaryFromTasks(
+                state.projects,
+                targetProjectId,
+                updatedTasks,
+              )
+            : state.projects,
+          undoToast: prevToast?.taskId === id ? null : state.undoToast,
+        }));
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+      }
+    });
   },
 
   reorderTasks: async (orderedIds: string[]) => {
@@ -692,8 +823,10 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       return;
     }
 
+    const seq = ++reorderSeq;
     const prevTasks = get().activeTasks;
-    const prevProjects = get().projects;
+    const prevProjectSummary =
+      get().projects.find((project) => project.id === activeProjectId) ?? null;
 
     const taskById = new Map<string, TaskDto>();
     for (const task of prevTasks) {
@@ -729,38 +862,59 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       ),
     }));
 
-    try {
-      const confirmedTasks = await ipc.taskReorder({
-        projectId: activeProjectId,
-        orderedIds,
-      });
+    await runLocalMutation(async () => {
+      try {
+        const confirmedTasks = await ipc.taskReorder({
+          projectId: activeProjectId,
+          orderedIds,
+        });
 
-      set((state) => {
-        if (state.settings.activeProjectId !== activeProjectId) {
-          return {
-            projects: syncProjectSummaryFromTasks(
-              state.projects,
-              activeProjectId,
-              confirmedTasks,
-            ),
-          };
-        }
-        return {
-          activeTasks: confirmedTasks,
-          projects: syncProjectSummaryFromTasks(
+        set((state) => {
+          if (seq !== reorderSeq) {
+            return state;
+          }
+          const nextProjects = syncProjectSummaryFromTasks(
             state.projects,
             activeProjectId,
             confirmedTasks,
-          ),
-        };
-      });
-    } catch (err: unknown) {
-      set({
-        activeTasks: prevTasks,
-        projects: prevProjects,
-        error: normalizeIpcError(err),
-      });
-    }
+          );
+          if (state.settings.activeProjectId !== activeProjectId) {
+            return { projects: nextProjects };
+          }
+          return {
+            activeTasks: confirmedTasks,
+            projects: nextProjects,
+          };
+        });
+      } catch (err: unknown) {
+        set((state) => {
+          if (seq !== reorderSeq) {
+            return state;
+          }
+          const shouldRollbackActive =
+            state.settings.activeProjectId === activeProjectId;
+          const nextProjects = prevProjectSummary
+            ? state.projects.map((project) =>
+                project.id === activeProjectId
+                  ? {
+                      ...project,
+                      openTaskCount: prevProjectSummary.openTaskCount,
+                      doneTaskCount: prevProjectSummary.doneTaskCount,
+                      nextAction: prevProjectSummary.nextAction,
+                      updatedAt: prevProjectSummary.updatedAt,
+                    }
+                  : project,
+              )
+            : state.projects;
+
+          return {
+            ...(shouldRollbackActive ? { activeTasks: prevTasks } : {}),
+            projects: nextProjects,
+            error: normalizeIpcError(err),
+          };
+        });
+      }
+    });
   },
 
   setOpacity: async (opacity: number) => {
@@ -775,23 +929,25 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       },
     }));
 
-    try {
-      const persisted = await ipc.settingsUpdateOpacity({ opacity: clamped });
-      if (seq === opacityRequestSeq) {
-        const finalOpacity = clampOpacity(persisted);
-        applyHudAlpha(finalOpacity);
-        set((state) => ({
-          settings: {
-            ...state.settings,
-            opacity: finalOpacity,
-          },
-        }));
+    await runLocalMutation(async () => {
+      try {
+        const persisted = await ipc.settingsUpdateOpacity({ opacity: clamped });
+        if (seq === opacityRequestSeq) {
+          const finalOpacity = clampOpacity(persisted);
+          applyHudAlpha(finalOpacity);
+          set((state) => ({
+            settings: {
+              ...state.settings,
+              opacity: finalOpacity,
+            },
+          }));
+        }
+      } catch (err: unknown) {
+        if (seq === opacityRequestSeq) {
+          set({ error: normalizeIpcError(err) });
+        }
       }
-    } catch (err: unknown) {
-      if (seq === opacityRequestSeq) {
-        set({ error: normalizeIpcError(err) });
-      }
-    }
+    });
   },
 
   setOpacityOpen: (open: boolean) => {
@@ -829,6 +985,7 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
   },
 
   setHudMode: async (mode: HudMode) => {
+    const seq = ++hudModeSeq;
     const prevMode = get().settings.hudMode;
     set((state) => ({
       settings: {
@@ -840,27 +997,36 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       settingsOpen: mode === 'pill' ? false : state.settingsOpen,
     }));
 
-    try {
-      const confirmedMode = await ipc.windowSetMode({ mode });
-      set((state) => ({
-        error: null,
-        settings: {
-          ...state.settings,
-          hudMode: confirmedMode,
-        },
-      }));
-    } catch (err: unknown) {
-      set((state) => ({
-        settings: {
-          ...state.settings,
-          hudMode: prevMode,
-        },
-        error: normalizeIpcError(err),
-      }));
-    }
+    await runLocalMutation(async () => {
+      try {
+        const confirmedMode = await ipc.windowSetMode({ mode });
+        if (seq !== hudModeSeq) {
+          return;
+        }
+        set((state) => ({
+          error: null,
+          settings: {
+            ...state.settings,
+            hudMode: confirmedMode,
+          },
+        }));
+      } catch (err: unknown) {
+        if (seq !== hudModeSeq) {
+          return;
+        }
+        set((state) => ({
+          settings: {
+            ...state.settings,
+            hudMode: prevMode,
+          },
+          error: normalizeIpcError(err),
+        }));
+      }
+    });
   },
 
   syncHudModeFromEvent: (mode: HudMode) => {
+    hudModeSeq += 1;
     set((state) => ({
       settings: {
         ...state.settings,
@@ -873,6 +1039,7 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
   },
 
   setAlwaysOnTop: async (enabled: boolean) => {
+    const seq = ++alwaysOnTopSeq;
     const prev = get().settings.alwaysOnTop;
     set((state) => ({
       settings: {
@@ -881,27 +1048,36 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       },
     }));
 
-    try {
-      const confirmed = await ipc.windowSetAlwaysOnTop({ enabled });
-      set((state) => ({
-        error: null,
-        settings: {
-          ...state.settings,
-          alwaysOnTop: confirmed,
-        },
-      }));
-    } catch (err: unknown) {
-      set((state) => ({
-        settings: {
-          ...state.settings,
-          alwaysOnTop: prev,
-        },
-        error: normalizeIpcError(err),
-      }));
-    }
+    await runLocalMutation(async () => {
+      try {
+        const confirmed = await ipc.windowSetAlwaysOnTop({ enabled });
+        if (seq !== alwaysOnTopSeq) {
+          return;
+        }
+        set((state) => ({
+          error: null,
+          settings: {
+            ...state.settings,
+            alwaysOnTop: confirmed,
+          },
+        }));
+      } catch (err: unknown) {
+        if (seq !== alwaysOnTopSeq) {
+          return;
+        }
+        set((state) => ({
+          settings: {
+            ...state.settings,
+            alwaysOnTop: prev,
+          },
+          error: normalizeIpcError(err),
+        }));
+      }
+    });
   },
 
   syncAlwaysOnTopFromEvent: (enabled: boolean) => {
+    alwaysOnTopSeq += 1;
     set((state) => ({
       settings: {
         ...state.settings,
@@ -911,6 +1087,7 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
   },
 
   setShowInTaskbar: async (enabled: boolean) => {
+    const seq = ++showInTaskbarSeq;
     const prev = get().settings.showInTaskbar;
     set((state) => ({
       settings: {
@@ -919,27 +1096,36 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       },
     }));
 
-    try {
-      const confirmed = await ipc.windowSetShowInTaskbar({ enabled });
-      set((state) => ({
-        error: null,
-        settings: {
-          ...state.settings,
-          showInTaskbar: confirmed,
-        },
-      }));
-    } catch (err: unknown) {
-      set((state) => ({
-        settings: {
-          ...state.settings,
-          showInTaskbar: prev,
-        },
-        error: normalizeIpcError(err),
-      }));
-    }
+    await runLocalMutation(async () => {
+      try {
+        const confirmed = await ipc.windowSetShowInTaskbar({ enabled });
+        if (seq !== showInTaskbarSeq) {
+          return;
+        }
+        set((state) => ({
+          error: null,
+          settings: {
+            ...state.settings,
+            showInTaskbar: confirmed,
+          },
+        }));
+      } catch (err: unknown) {
+        if (seq !== showInTaskbarSeq) {
+          return;
+        }
+        set((state) => ({
+          settings: {
+            ...state.settings,
+            showInTaskbar: prev,
+          },
+          error: normalizeIpcError(err),
+        }));
+      }
+    });
   },
 
   setGhostMode: async (enabled: boolean) => {
+    const seq = ++ghostModeSeq;
     const prev = get().settings.ghostMode;
     set((state) => ({
       settings: {
@@ -950,29 +1136,38 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       settingsOpen: enabled ? false : state.settingsOpen,
     }));
 
-    try {
-      const confirmed = await ipc.windowSetGhostMode({ enabled });
-      set((state) => ({
-        error: null,
-        settings: {
-          ...state.settings,
-          ghostMode: confirmed,
-        },
-        opacityOpen: confirmed ? false : state.opacityOpen,
-        settingsOpen: confirmed ? false : state.settingsOpen,
-      }));
-    } catch (err: unknown) {
-      set((state) => ({
-        settings: {
-          ...state.settings,
-          ghostMode: prev,
-        },
-        error: normalizeIpcError(err),
-      }));
-    }
+    await runLocalMutation(async () => {
+      try {
+        const confirmed = await ipc.windowSetGhostMode({ enabled });
+        if (seq !== ghostModeSeq) {
+          return;
+        }
+        set((state) => ({
+          error: null,
+          settings: {
+            ...state.settings,
+            ghostMode: confirmed,
+          },
+          opacityOpen: confirmed ? false : state.opacityOpen,
+          settingsOpen: confirmed ? false : state.settingsOpen,
+        }));
+      } catch (err: unknown) {
+        if (seq !== ghostModeSeq) {
+          return;
+        }
+        set((state) => ({
+          settings: {
+            ...state.settings,
+            ghostMode: prev,
+          },
+          error: normalizeIpcError(err),
+        }));
+      }
+    });
   },
 
   syncGhostModeFromEvent: (enabled: boolean) => {
+    ghostModeSeq += 1;
     set((state) => ({
       settings: {
         ...state.settings,
@@ -984,6 +1179,7 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
   },
 
   setAutostart: async (enabled: boolean) => {
+    const seq = ++autostartSeq;
     const prev = get().settings.autostartEnabled;
     set((state) => ({
       settings: {
@@ -992,45 +1188,55 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
       },
     }));
 
-    try {
-      const confirmed = await ipc.settingsSetAutostart({ enabled });
-      set((state) => ({
-        error: null,
-        settings: {
-          ...state.settings,
-          autostartEnabled: confirmed,
-        },
-      }));
-    } catch (err: unknown) {
-      set((state) => ({
-        settings: {
-          ...state.settings,
-          autostartEnabled: prev,
-        },
-        error: normalizeIpcError(err),
-      }));
-    }
+    await runLocalMutation(async () => {
+      try {
+        const confirmed = await ipc.settingsSetAutostart({ enabled });
+        if (seq !== autostartSeq) {
+          return;
+        }
+        set((state) => ({
+          error: null,
+          settings: {
+            ...state.settings,
+            autostartEnabled: confirmed,
+          },
+        }));
+      } catch (err: unknown) {
+        if (seq !== autostartSeq) {
+          return;
+        }
+        set((state) => ({
+          settings: {
+            ...state.settings,
+            autostartEnabled: prev,
+          },
+          error: normalizeIpcError(err),
+        }));
+      }
+    });
   },
 
   updateHotkeys: async (input: SettingsUpdateHotkeysInput) => {
-    try {
-      const warnings = await ipc.settingsUpdateHotkeys(input);
-      set((state) => ({
-        error: null,
-        settings: {
-          ...state.settings,
-          hotkeyToggle: input.hotkeyToggle,
-          hotkeySwitcher: input.hotkeySwitcher,
-          hotkeyGhost: input.hotkeyGhost,
-        },
-        warnings,
-      }));
-      return { ok: true, warnings };
-    } catch (err: unknown) {
-      const normalized = normalizeIpcError(err);
-      set({ error: normalized });
-      return { ok: false, warnings: [], error: normalized.message };
-    }
+    return runLocalMutation(async () => {
+      try {
+        const warnings = await ipc.settingsUpdateHotkeys(input);
+        set((state) => ({
+          error: null,
+          settings: {
+            ...state.settings,
+            hotkeyToggle: input.hotkeyToggle,
+            hotkeySwitcher: input.hotkeySwitcher,
+            hotkeyGhost: input.hotkeyGhost,
+          },
+          warnings,
+        }));
+        return { ok: true, warnings };
+      } catch (err: unknown) {
+        const normalized = normalizeIpcError(err);
+        set({ error: normalized });
+        return { ok: false, warnings: [], error: normalized.message };
+      }
+    });
   },
 
   syncHotkeysFromEvent: (dto: HotkeysDto) => {
@@ -1064,46 +1270,68 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
   setObsidianVault: async (vaultDir: string | null) => {
     set({ error: null });
     const normalizedVault = vaultDir?.trim() ? vaultDir.trim() : null;
-    try {
-      const status = await ipc.syncSetObsidianVault({
-        vaultDir: normalizedVault,
-      });
-      set((state) => ({
-        error: null,
-        obsidianSyncStatus: status,
-        settings: {
-          ...state.settings,
-          obsidianVaultDir: status.vaultDir,
-        },
-      }));
-      if (status.enabled) {
-        await get().refreshFromExternalChange();
-      }
-      return status;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
+    const status = await runLocalMutation(
+      async () => {
+        try {
+          const result = await ipc.syncSetObsidianVault({
+            vaultDir: normalizedVault,
+          });
+          set((state) => ({
+            error: null,
+            obsidianSyncStatus: result,
+            settings: {
+              ...state.settings,
+              obsidianVaultDir: result.vaultDir,
+            },
+          }));
+          return result;
+        } catch (err: unknown) {
+          set({ error: normalizeIpcError(err) });
+          return null;
+        }
+      },
+      { deferCoalescedRefresh: true },
+    );
+
+    if (status?.enabled) {
+      pendingExternalRefresh = false;
+      await get().refreshFromExternalChange();
+    } else {
+      flushDeferredExternalRefresh();
     }
+    return status;
   },
 
   triggerObsidianSync: async () => {
     set({ error: null });
-    try {
-      const status = await ipc.syncTriggerNow();
-      set((state) => ({
-        error: null,
-        obsidianSyncStatus: status,
-        settings: {
-          ...state.settings,
-          obsidianVaultDir: status.vaultDir,
-        },
-      }));
+    const status = await runLocalMutation(
+      async () => {
+        try {
+          const result = await ipc.syncTriggerNow();
+          set((state) => ({
+            error: null,
+            obsidianSyncStatus: result,
+            settings: {
+              ...state.settings,
+              obsidianVaultDir: result.vaultDir,
+            },
+          }));
+          return result;
+        } catch (err: unknown) {
+          set({ error: normalizeIpcError(err) });
+          return null;
+        }
+      },
+      { deferCoalescedRefresh: true },
+    );
+
+    if (status !== null) {
+      pendingExternalRefresh = false;
       await get().refreshFromExternalChange();
-      return status;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
+    } else {
+      flushDeferredExternalRefresh();
     }
+    return status;
   },
 
   exportJson: async (path: string) => {
@@ -1120,15 +1348,27 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
 
   importJson: async (path: string) => {
     set({ error: null });
-    try {
-      const report = await ipc.syncImportJson({ path });
-      set({ error: null });
+    const report = await runLocalMutation(
+      async () => {
+        try {
+          const result = await ipc.syncImportJson({ path });
+          set({ error: null });
+          return result;
+        } catch (err: unknown) {
+          set({ error: normalizeIpcError(err) });
+          return null;
+        }
+      },
+      { deferCoalescedRefresh: true },
+    );
+
+    if (report !== null) {
+      pendingExternalRefresh = false;
       await get().refreshFromExternalChange();
-      return report;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
+    } else {
+      flushDeferredExternalRefresh();
     }
+    return report;
   },
 
   exportMarkdown: async (dir: string) => {
@@ -1145,15 +1385,27 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
 
   importMarkdown: async (dir: string) => {
     set({ error: null });
-    try {
-      const report = await ipc.syncImportMarkdown({ dir });
-      set({ error: null });
+    const report = await runLocalMutation(
+      async () => {
+        try {
+          const result = await ipc.syncImportMarkdown({ dir });
+          set({ error: null });
+          return result;
+        } catch (err: unknown) {
+          set({ error: normalizeIpcError(err) });
+          return null;
+        }
+      },
+      { deferCoalescedRefresh: true },
+    );
+
+    if (report !== null) {
+      pendingExternalRefresh = false;
       await get().refreshFromExternalChange();
-      return report;
-    } catch (err: unknown) {
-      set({ error: normalizeIpcError(err) });
-      return null;
+    } else {
+      flushDeferredExternalRefresh();
     }
+    return report;
   },
 
   hideToTray: async () => {
@@ -1226,7 +1478,8 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
   clearError: () => {
     set({ error: null });
   },
-}));
+  };
+});
 
 export function selectActiveProject(
   state: HudStoreState,

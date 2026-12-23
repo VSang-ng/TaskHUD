@@ -52,8 +52,14 @@ export function useWindowHeightSync({
 }: UseWindowHeightSyncOptions): void {
   const lastSentHeightRef = useRef<number | null>(null);
   const pillExpandedTemporarilyRef = useRef<boolean>(false);
+  const prevModeRef = useRef<HudMode>(mode);
 
   useEffect(() => {
+    if (prevModeRef.current !== mode) {
+      prevModeRef.current = mode;
+      lastSentHeightRef.current = null;
+    }
+
     if (!enabled) {
       return;
     }

@@ -14,12 +14,17 @@ export function UndoToast({ toast, onUndo, onDismiss }: UndoToastProps) {
   const [remainingMs, setRemainingMs] = useState<number>(HUD_TIMINGS.UNDO_DURATION_MS);
   const [isAnimating, setIsAnimating] = useState<boolean>(false);
 
+  const toastExpiresAt = toast?.expiresAt ?? null;
+  const toastTaskId = toast?.taskId ?? null;
+  const hasToast = toast !== null;
+
   // Drive smooth CSS countdown progress bar + auto-dismiss timeout (zero setInterval polling).
+  // Keyed on taskId + expiresAt so editing a task's title never resets the 4s countdown.
   useEffect(() => {
-    if (!toast) return;
+    if (toastTaskId === null || toastExpiresAt === null) return;
 
     const now = Date.now();
-    const msLeft = Math.max(0, toast.expiresAt - now);
+    const msLeft = Math.max(0, toastExpiresAt - now);
     const initialRatio = Math.min(1, msLeft / HUD_TIMINGS.UNDO_DURATION_MS);
 
     setIsAnimating(false);
@@ -45,11 +50,11 @@ export function UndoToast({ toast, onUndo, onDismiss }: UndoToastProps) {
       }
       clearTimeout(dismissTimer);
     };
-  }, [toast, onDismiss]);
+  }, [toastTaskId, toastExpiresAt, onDismiss]);
 
   // Support Ctrl+Z undo while toast is visible (unless user is typing in an input/textarea).
   useEffect(() => {
-    if (!toast) return;
+    if (!hasToast) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -70,7 +75,7 @@ export function UndoToast({ toast, onUndo, onDismiss }: UndoToastProps) {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [toast, onUndo]);
+  }, [hasToast, onUndo]);
 
   if (!toast) {
     return null;
