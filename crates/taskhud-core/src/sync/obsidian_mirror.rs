@@ -1,26 +1,32 @@
 //! 2-way Obsidian Vault Markdown mirror with `notify` watcher, 400ms debounce,
-//! `PRAGMA data_version` DB-change detection, and FNV-1a content hashing for echo-loop prevention (S7-T03).
+//! `PRAGMA data_version` DB-change detection, schema v3 `obsidian_sync_state` 3-way
+//! reconciliation, and FNV-1a content hashing for echo-loop prevention (S7-T03 / S8).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use rusqlite::Connection;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-use crate::db::{self, migrations, now_ms, projects_repo, tasks_repo};
+use crate::db::{self, migrations, now_ms, projects_repo, settings_repo, tasks_repo};
 use crate::error::{AppError, AppResult};
-use crate::models::dto::ObsidianSyncStatusDto;
-use crate::sync::backup::{is_markdown_path, upsert_parsed_markdown_project, write_utf8_file};
+use crate::models::dto::{ObsidianSyncStatusDto, ProjectSummaryDto, TaskDto};
+use crate::sync::backup::{
+    is_markdown_path, upsert_parsed_markdown_project,
+    upsert_parsed_markdown_project_tx_with_options, write_utf8_file, MarkdownUpsertOptions,
+};
 use crate::sync::markdown::{
     has_taskhud_frontmatter, parse_project_markdown, project_filename, serialize_project_markdown,
+    unescape_yaml_scalar, ParsedMarkdownProject,
 };
 
 pub const DEFAULT_DEBOUNCE_MS: u64 = 400;
+pub const ARCHIVE_DIR_NAME: &str = ".taskhud-archive";
 const POLL_TICK_MS: u64 = 100;
 const DB_CHECK_INTERVAL_MS: u64 = 250;
 
@@ -37,8 +43,105 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Strips a leading UTF-8 BOM and normalizes CRLF (`\r\n`) to LF (`\n`) so Windows line-ending
+/// variations never cause spurious re-imports or conflicts.
+fn normalize_line_endings(bytes: &[u8]) -> Vec<u8> {
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let mut out = Vec::with_capacity(slice.len());
+    let mut i = 0;
+    while i < slice.len() {
+        if slice[i] == b'\r' && i + 1 < slice.len() && slice[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(slice[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn hash_content_u64(bytes: &[u8]) -> u64 {
+    fnv1a64(&normalize_line_endings(bytes))
+}
+
+fn hash_hex(hash: u64) -> String {
+    format!("{hash:016x}")
+}
+
+/// Returns `true` when `file_name` is a TaskHUD conflict copy (`*.conflict.md` or `*.conflict-*.md`).
+fn is_conflict_filename(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let Some(stem) = lower.strip_suffix(".md") else {
+        return false;
+    };
+    if stem.ends_with(".conflict") {
+        return true;
+    }
+    if let Some(idx) = stem.rfind(".conflict-") {
+        return !stem[idx + ".conflict-".len()..].is_empty();
+    }
+    false
+}
+
+/// Returns `true` when any path component points inside `.taskhud-archive/`.
+fn is_in_archive_dir(path: &Path) -> bool {
+    path.components().any(|comp| {
+        comp.as_os_str()
+            .to_str()
+            .map(|s| s.eq_ignore_ascii_case(ARCHIVE_DIR_NAME))
+            .unwrap_or(false)
+    })
+}
+
+/// Returns `true` when `path` is a syncable `.md` file in the vault (ignoring `.taskhud-archive/`,
+/// `*.conflict.md`, and `*.conflict-*.md` so conflict copies and archives never re-import or loop).
+pub fn is_syncable_markdown_path(path: &Path) -> bool {
+    if !is_markdown_path(path) || is_in_archive_dir(path) {
+        return false;
+    }
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    !is_conflict_filename(file_name)
+}
+
+/// Normalizes a vault directory path into a deterministic lookup key for `obsidian_sync_state`
+/// across Windows `\\?\` prefixes, slash styles, trailing separators, and case differences.
+pub(crate) fn normalize_vault_dir_key(vault_dir: &Path) -> String {
+    let resolved = fs::canonicalize(vault_dir).unwrap_or_else(|_| vault_dir.to_path_buf());
+    let raw = resolved.to_string_lossy();
+
+    #[cfg(target_os = "windows")]
+    {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let unc_fixed = if let Some(unc_rest) = stripped.strip_prefix(r"UNC\") {
+            format!(r"\\{unc_rest}")
+        } else {
+            stripped.to_string()
+        };
+        let normalized_sep = unc_fixed.replace('/', "\\");
+        let trimmed = if normalized_sep.len() > 3 {
+            normalized_sep.trim_end_matches('\\')
+        } else {
+            normalized_sep.as_str()
+        };
+        trimmed.to_lowercase()
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let trimmed = if raw.len() > 1 {
+            raw.trim_end_matches('/')
+        } else {
+            raw.as_ref()
+        };
+        trimmed.to_string()
+    }
+}
+
 /// Normalizes a filesystem path into a canonical lookup key so Windows `\\?\` prefixes
-/// and differing case/separators always match inside the hash map.
+/// and differing case/separators always match inside the in-memory hash map.
 fn normalize_path_key(path: &Path) -> PathBuf {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
@@ -53,7 +156,12 @@ fn normalize_path_key(path: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        PathBuf::from(stripped.to_lowercase())
+        let unc_fixed = if let Some(unc_rest) = stripped.strip_prefix(r"UNC\") {
+            format!(r"\\{unc_rest}")
+        } else {
+            stripped.to_string()
+        };
+        PathBuf::from(unc_fixed.replace('/', "\\").to_lowercase())
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -61,32 +169,777 @@ fn normalize_path_key(path: &Path) -> PathBuf {
     }
 }
 
-/// Scans `vault_dir` for existing TaskHUD `.md` files and returns a map of `project_id -> file_path`.
+/// Formats a Unix timestamp (seconds) as UTC `YYYYMMDD-HHMMSS` without external crates.
+fn format_utc_timestamp_compact(unix_secs: i64) -> String {
+    let secs_of_day = unix_secs.rem_euclid(86_400);
+    let days = unix_secs.div_euclid(86_400);
+
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    format!("{year:04}{m:02}{d:02}-{hour:02}{minute:02}{second:02}")
+}
+
+fn current_utc_timestamp_compact() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_utc_timestamp_compact(secs)
+}
+
+fn file_stem_without_md(file_name: &str) -> &str {
+    if file_name.len() >= 3 && file_name[file_name.len() - 3..].eq_ignore_ascii_case(".md") {
+        &file_name[..file_name.len() - 3]
+    } else {
+        file_name
+    }
+}
+
+/// Chooses `<stem>.conflict.md` if unused, otherwise `<stem>.conflict-<YYYYMMDD-HHMMSS>.md`
+/// (appending `-<n>` if multiple conflicts occur within the same second).
+fn next_conflict_copy_path(vault_dir: &Path, file_name: &str) -> PathBuf {
+    let stem = file_stem_without_md(file_name);
+    let primary = vault_dir.join(format!("{stem}.conflict.md"));
+    if !primary.exists() {
+        return primary;
+    }
+
+    let ts = current_utc_timestamp_compact();
+    let dated = vault_dir.join(format!("{stem}.conflict-{ts}.md"));
+    if !dated.exists() {
+        return dated;
+    }
+
+    let mut counter: usize = 1;
+    loop {
+        let candidate = vault_dir.join(format!("{stem}.conflict-{ts}-{counter}.md"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SyncStateRow {
+    vault_dir: String,
+    project_id: String,
+    file_name: String,
+    last_file_hash: String,
+    last_db_hash: String,
+    last_task_ids: Vec<String>,
+    synced_at: i64,
+}
+
+fn parse_task_ids_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn load_sync_states_for_vault(
+    conn: &Connection,
+    vault_key: &str,
+) -> AppResult<HashMap<String, SyncStateRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT vault_dir, project_id, file_name, last_file_hash, last_db_hash, last_task_ids, synced_at
+         FROM obsidian_sync_state
+         WHERE vault_dir = ?1",
+    )?;
+    let rows = stmt.query_map(params![vault_key], |row| {
+        let ids_json: String = row.get(5)?;
+        Ok(SyncStateRow {
+            vault_dir: row.get(0)?,
+            project_id: row.get(1)?,
+            file_name: row.get(2)?,
+            last_file_hash: row.get(3)?,
+            last_db_hash: row.get(4)?,
+            last_task_ids: parse_task_ids_json(&ids_json),
+            synced_at: row.get(6)?,
+        })
+    })?;
+
+    let mut map = HashMap::new();
+    for row in rows {
+        let state = row?;
+        map.insert(state.project_id.clone(), state);
+    }
+    Ok(map)
+}
+
+fn load_sync_state(
+    conn: &Connection,
+    vault_key: &str,
+    project_id: &str,
+) -> AppResult<Option<SyncStateRow>> {
+    conn.query_row(
+        "SELECT vault_dir, project_id, file_name, last_file_hash, last_db_hash, last_task_ids, synced_at
+         FROM obsidian_sync_state
+         WHERE vault_dir = ?1 AND project_id = ?2",
+        params![vault_key, project_id],
+        |row| {
+            let ids_json: String = row.get(5)?;
+            Ok(SyncStateRow {
+                vault_dir: row.get(0)?,
+                project_id: row.get(1)?,
+                file_name: row.get(2)?,
+                last_file_hash: row.get(3)?,
+                last_db_hash: row.get(4)?,
+                last_task_ids: parse_task_ids_json(&ids_json),
+                synced_at: row.get(6)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn upsert_sync_state(conn: &Connection, state: &SyncStateRow) -> AppResult<()> {
+    let mut sorted_ids = state.last_task_ids.clone();
+    sorted_ids.sort();
+    sorted_ids.dedup();
+    let ids_json = serde_json::to_string(&sorted_ids)
+        .map_err(|e| AppError::DbError(format!("Failed to serialize sync task IDs: {e}")))?;
+
+    conn.execute(
+        "INSERT INTO obsidian_sync_state (
+             vault_dir, project_id, file_name, last_file_hash, last_db_hash, last_task_ids, synced_at
+         )
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(vault_dir, project_id) DO UPDATE SET
+             file_name = excluded.file_name,
+             last_file_hash = excluded.last_file_hash,
+             last_db_hash = excluded.last_db_hash,
+             last_task_ids = excluded.last_task_ids,
+             synced_at = excluded.synced_at",
+        params![
+            state.vault_dir,
+            state.project_id,
+            state.file_name,
+            state.last_file_hash,
+            state.last_db_hash,
+            ids_json,
+            state.synced_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn delete_sync_state(conn: &Connection, vault_key: &str, project_id: &str) -> AppResult<()> {
+    conn.execute(
+        "DELETE FROM obsidian_sync_state WHERE vault_dir = ?1 AND project_id = ?2",
+        params![vault_key, project_id],
+    )?;
+    Ok(())
+}
+
+struct DbProjectSnapshot {
+    project: ProjectSummaryDto,
+    tasks: Vec<TaskDto>,
+    markdown: String,
+    hash_u64: u64,
+    hash_hex: String,
+    task_ids: Vec<String>,
+    target_file_name: String,
+}
+
+impl DbProjectSnapshot {
+    fn from_parts(project: ProjectSummaryDto, tasks: Vec<TaskDto>) -> Self {
+        let markdown = serialize_project_markdown(&project, &tasks);
+        let hash_u64 = hash_content_u64(markdown.as_bytes());
+        let hash_hex = hash_hex(hash_u64);
+        let mut task_ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+        task_ids.sort();
+        let target_file_name = project_filename(&project.name, &project.id);
+        Self {
+            project,
+            tasks,
+            markdown,
+            hash_u64,
+            hash_hex,
+            task_ids,
+            target_file_name,
+        }
+    }
+}
+
+fn load_all_db_project_snapshots(
+    conn: &Connection,
+) -> AppResult<HashMap<String, DbProjectSnapshot>> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    let projects = projects_repo::list_project_summaries(&tx)?;
+    let mut snapshots = HashMap::with_capacity(projects.len());
+    for project in projects {
+        let tasks = tasks_repo::list_tasks_for_project(&tx, &project.id)?;
+        let snapshot = DbProjectSnapshot::from_parts(project, tasks);
+        snapshots.insert(snapshot.project.id.clone(), snapshot);
+    }
+    tx.commit()?;
+    Ok(snapshots)
+}
+
+fn load_db_project_snapshot(
+    conn: &Connection,
+    project_id: &str,
+) -> AppResult<Option<DbProjectSnapshot>> {
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    let project = match projects_repo::get_project_summary(&tx, project_id) {
+        Ok(p) => p,
+        Err(AppError::NotFound(_)) => {
+            tx.commit()?;
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    let tasks = tasks_repo::list_tasks_for_project(&tx, &project.id)?;
+    tx.commit()?;
+    Ok(Some(DbProjectSnapshot::from_parts(project, tasks)))
+}
+
+struct DiskProjectFile {
+    path: PathBuf,
+    file_name: String,
+    content: String,
+    hash_u64: u64,
+    hash_hex: String,
+}
+
+fn read_disk_project_file(path: &Path) -> AppResult<Option<DiskProjectFile>> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(AppError::DbError(format!(
+                "Failed to read Markdown file '{}': {e}",
+                path.display()
+            )));
+        }
+    };
+    let Ok(content) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    let hash_u64 = hash_content_u64(content.as_bytes());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project.md")
+        .to_string();
+    Ok(Some(DiskProjectFile {
+        path: path.to_path_buf(),
+        file_name,
+        content,
+        hash_u64,
+        hash_hex: hash_hex(hash_u64),
+    }))
+}
+
+/// Extracts the `id:` scalar from a TaskHUD YAML frontmatter block without failing on body errors.
+fn extract_frontmatter_project_id(content: &str) -> Option<String> {
+    if !has_taskhud_frontmatter(content) {
+        return None;
+    }
+    let normalized = content
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(content)
+        .replace("\r\n", "\n");
+    let mut lines = normalized.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            return None;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = trimmed.split_once(':') {
+            if key.trim() == "id" {
+                if let Ok(unescaped) = unescape_yaml_scalar(val) {
+                    let id = unescaped.trim();
+                    if !id.is_empty() {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts all task IDs explicitly stamped as `<!-- taskhud:id=... -->` in Markdown text.
+fn extract_stamped_task_ids(content: &str) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for line in content.lines() {
+        let trimmed = line.trim_end();
+        if let Some(without_close) = trimmed.strip_suffix("-->") {
+            if let Some(start_idx) = without_close.rfind("<!--") {
+                let comment_body = without_close[start_idx + 4..].trim();
+                if let Some(kv_str) = comment_body.strip_prefix("taskhud:") {
+                    for part in kv_str.split(',') {
+                        if let Some((k, v)) = part.split_once('=') {
+                            if k.trim() == "id" {
+                                let val = v.trim();
+                                if !val.is_empty() {
+                                    ids.insert(val.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn ensure_active_project_tx(tx: &Transaction<'_>, now: i64) -> AppResult<()> {
+    let current_active: Option<String> = tx
+        .query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![settings_repo::KEY_ACTIVE_PROJECT_ID],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let current_valid = match current_active.as_deref() {
+        Some(active_id) => tx
+            .query_row(
+                "SELECT 1 FROM projects WHERE id = ?1",
+                params![active_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some(),
+        None => false,
+    };
+
+    if !current_valid {
+        let fallback: Option<String> = tx
+            .query_row(
+                "SELECT id FROM projects
+                 ORDER BY
+                     CASE status
+                         WHEN 'active' THEN 0
+                         WHEN 'paused' THEN 1
+                         ELSE 2
+                     END ASC,
+                     sort_order ASC,
+                     created_at ASC
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = fallback {
+            tx.execute(
+                "INSERT INTO app_settings (key, value, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![settings_repo::KEY_ACTIVE_PROJECT_ID, id, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_markdown_upsert(
+    conn: &Connection,
+    parsed: &ParsedMarkdownProject,
+    options: &MarkdownUpsertOptions<'_>,
+) -> AppResult<()> {
+    let now = now_ms();
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    upsert_parsed_markdown_project_tx_with_options(&tx, parsed, now, options)?;
+    tx.execute(
+        "INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?1, 'true', ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        params![settings_repo::KEY_HAS_SEEDED, now],
+    )?;
+    ensure_active_project_tx(&tx, now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Writes `content` atomically to `target_path`, recording its normalized hash BEFORE writing
+/// and again after creation so concurrent `notify` events recognize TaskHUD's own writes as echoes.
+fn write_tracked_markdown(
+    target_path: &Path,
+    content: &str,
+    content_hash_u64: u64,
+    hashes: &mut HashMap<PathBuf, u64>,
+) -> AppResult<()> {
+    let pre_key = normalize_path_key(target_path);
+    hashes.insert(pre_key, content_hash_u64);
+    write_utf8_file(target_path, content)?;
+    let post_key = normalize_path_key(target_path);
+    hashes.insert(post_key, content_hash_u64);
+    Ok(())
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct ReconcileOutcome {
+    db_changed: bool,
+    disk_written: bool,
+}
+
+/// Scans `vault_dir` for existing syncable TaskHUD `.md` files and returns `project_id -> file_path`.
 fn scan_existing_taskhud_files(vault_dir: &Path) -> HashMap<String, PathBuf> {
     let mut map = HashMap::new();
     let Ok(entries) = fs::read_dir(vault_dir) else {
         return map;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() || !is_markdown_path(&path) {
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_syncable_markdown_path(path))
+        .collect();
+    paths.sort();
+
+    for path in paths {
+        let Ok(bytes) = fs::read(&path) else {
             continue;
-        }
-        if let Ok(content) = fs::read_to_string(&path) {
-            if has_taskhud_frontmatter(&content) {
-                if let Ok(parsed) = parse_project_markdown(&content) {
-                    map.insert(parsed.id, path);
-                }
-            }
+        };
+        let Ok(content) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if let Some(project_id) = extract_frontmatter_project_id(&content) {
+            map.insert(project_id, path);
         }
     }
     map
 }
 
-/// Serializes all SQLite projects to `vault_dir`, writing ONLY files whose content hash changed.
+struct ReconcileContext<'a> {
+    vault_dir: &'a Path,
+    vault_key: &'a str,
+    hashes: &'a mut HashMap<PathBuf, u64>,
+}
+
+/// Finalizes a Case 8 new-vault-file import after `parsed` has been persisted in SQLite.
+fn finalize_new_vault_file_import(
+    conn: &Connection,
+    ctx: &mut ReconcileContext<'_>,
+    project_id: &str,
+    disk_file: &DiskProjectFile,
+) -> AppResult<ReconcileOutcome> {
+    let post_db = load_db_project_snapshot(conn, project_id)?
+        .ok_or_else(|| AppError::NotFound(format!("Project '{project_id}'")))?;
+    let stamped_ids = extract_stamped_task_ids(&disk_file.content);
+    let minted_new_ids = post_db.tasks.iter().any(|t| !stamped_ids.contains(&t.id));
+
+    let (final_file_hash, disk_written) = if minted_new_ids {
+        write_tracked_markdown(
+            &disk_file.path,
+            &post_db.markdown,
+            post_db.hash_u64,
+            ctx.hashes,
+        )?;
+        (post_db.hash_hex.clone(), true)
+    } else {
+        ctx.hashes
+            .insert(normalize_path_key(&disk_file.path), disk_file.hash_u64);
+        (disk_file.hash_hex.clone(), false)
+    };
+
+    upsert_sync_state(
+        conn,
+        &SyncStateRow {
+            vault_dir: ctx.vault_key.to_string(),
+            project_id: project_id.to_string(),
+            file_name: disk_file.file_name.clone(),
+            last_file_hash: final_file_hash,
+            last_db_hash: post_db.hash_hex.clone(),
+            last_task_ids: post_db.task_ids.clone(),
+            synced_at: now_ms(),
+        },
+    )?;
+
+    Ok(ReconcileOutcome {
+        db_changed: true,
+        disk_written,
+    })
+}
+
+/// Executes the unified 3-way reconciliation matrix for a single `project_id`.
+fn reconcile_single_project(
+    conn: &Connection,
+    ctx: &mut ReconcileContext<'_>,
+    project_id: &str,
+    db: Option<&DbProjectSnapshot>,
+    disk: Option<&DiskProjectFile>,
+    base: Option<&SyncStateRow>,
+) -> AppResult<ReconcileOutcome> {
+    match (db, disk, base) {
+        // Case 1 / 2 / 3 / 4: Exists on DB, Disk, and SyncState base.
+        (Some(db_snap), Some(disk_file), Some(base_row)) => {
+            let disk_changed = disk_file.hash_hex != base_row.last_file_hash;
+            let db_changed = db_snap.hash_hex != base_row.last_db_hash;
+
+            match (disk_changed, db_changed) {
+                // Case 1: Unchanged — strict no-op (0 DB writes, 0 disk writes).
+                (false, false) => {
+                    ctx.hashes
+                        .insert(normalize_path_key(&disk_file.path), disk_file.hash_u64);
+                    Ok(ReconcileOutcome::default())
+                }
+
+                // Case 2: DB-only changed — atomic export DB -> Disk, remove stale renamed file.
+                (false, true) => {
+                    let target_path = ctx.vault_dir.join(&db_snap.target_file_name);
+                    write_tracked_markdown(
+                        &target_path,
+                        &db_snap.markdown,
+                        db_snap.hash_u64,
+                        ctx.hashes,
+                    )?;
+
+                    let old_key = normalize_path_key(&disk_file.path);
+                    let new_key = normalize_path_key(&target_path);
+                    if old_key != new_key && disk_file.path.exists() {
+                        let _ = fs::remove_file(&disk_file.path);
+                        ctx.hashes.remove(&old_key);
+                    }
+
+                    upsert_sync_state(
+                        conn,
+                        &SyncStateRow {
+                            vault_dir: ctx.vault_key.to_string(),
+                            project_id: project_id.to_string(),
+                            file_name: db_snap.target_file_name.clone(),
+                            last_file_hash: db_snap.hash_hex.clone(),
+                            last_db_hash: db_snap.hash_hex.clone(),
+                            last_task_ids: db_snap.task_ids.clone(),
+                            synced_at: now_ms(),
+                        },
+                    )?;
+
+                    Ok(ReconcileOutcome {
+                        db_changed: false,
+                        disk_written: true,
+                    })
+                }
+
+                // Case 3: Disk-only changed — parse + base-diff upsert + mass-delete guard.
+                (true, false) => {
+                    let parsed = parse_project_markdown(&disk_file.content)?;
+                    let base_ids: HashSet<String> =
+                        base_row.last_task_ids.iter().cloned().collect();
+                    let options = MarkdownUpsertOptions {
+                        base_task_ids: Some(&base_ids),
+                        enforce_mass_delete_guard: true,
+                    };
+                    apply_markdown_upsert(conn, &parsed, &options)?;
+
+                    let post_db = load_db_project_snapshot(conn, project_id)?
+                        .ok_or_else(|| AppError::NotFound(format!("Project '{project_id}'")))?;
+                    let stamped_ids = extract_stamped_task_ids(&disk_file.content);
+                    let minted_new_ids = post_db.tasks.iter().any(|t| !stamped_ids.contains(&t.id));
+
+                    let (final_file_hash, disk_written) = if minted_new_ids {
+                        write_tracked_markdown(
+                            &disk_file.path,
+                            &post_db.markdown,
+                            post_db.hash_u64,
+                            ctx.hashes,
+                        )?;
+                        (post_db.hash_hex.clone(), true)
+                    } else {
+                        ctx.hashes
+                            .insert(normalize_path_key(&disk_file.path), disk_file.hash_u64);
+                        (disk_file.hash_hex.clone(), false)
+                    };
+
+                    upsert_sync_state(
+                        conn,
+                        &SyncStateRow {
+                            vault_dir: ctx.vault_key.to_string(),
+                            project_id: project_id.to_string(),
+                            file_name: disk_file.file_name.clone(),
+                            last_file_hash: final_file_hash,
+                            last_db_hash: post_db.hash_hex.clone(),
+                            last_task_ids: post_db.task_ids.clone(),
+                            synced_at: now_ms(),
+                        },
+                    )?;
+
+                    Ok(ReconcileOutcome {
+                        db_changed: true,
+                        disk_written,
+                    })
+                }
+
+                // Case 4: Both changed — conflict copy + base-diff merge + re-export.
+                (true, true) => {
+                    let base_ids: HashSet<String> =
+                        base_row.last_task_ids.iter().cloned().collect();
+                    reconcile_conflict_merge(conn, ctx, project_id, db_snap, disk_file, &base_ids)
+                }
+            }
+        }
+
+        // Case 5: Deleted in DB (`!db_exists && base_exists`) — remove sync state.
+        (None, _, Some(_)) => {
+            delete_sync_state(conn, ctx.vault_key, project_id)?;
+            Ok(ReconcileOutcome::default())
+        }
+
+        // Case 6 & Brand-new DB project (`db_exists && !disk_exists`):
+        // Never delete the SQLite project; atomically export DB -> Disk and update sync state.
+        (Some(db_snap), None, _) => {
+            let target_path = ctx.vault_dir.join(&db_snap.target_file_name);
+            write_tracked_markdown(
+                &target_path,
+                &db_snap.markdown,
+                db_snap.hash_u64,
+                ctx.hashes,
+            )?;
+
+            upsert_sync_state(
+                conn,
+                &SyncStateRow {
+                    vault_dir: ctx.vault_key.to_string(),
+                    project_id: project_id.to_string(),
+                    file_name: db_snap.target_file_name.clone(),
+                    last_file_hash: db_snap.hash_hex.clone(),
+                    last_db_hash: db_snap.hash_hex.clone(),
+                    last_task_ids: db_snap.task_ids.clone(),
+                    synced_at: now_ms(),
+                },
+            )?;
+
+            Ok(ReconcileOutcome {
+                db_changed: false,
+                disk_written: true,
+            })
+        }
+
+        // Case 7: First-time v2 -> v3 upgrade (`db_exists && disk_exists && !base_exists`).
+        (Some(db_snap), Some(disk_file), None) => {
+            if disk_file.hash_hex == db_snap.hash_hex {
+                // Equal after CRLF normalization -> strict no-op + seed sync_state.
+                ctx.hashes
+                    .insert(normalize_path_key(&disk_file.path), disk_file.hash_u64);
+                upsert_sync_state(
+                    conn,
+                    &SyncStateRow {
+                        vault_dir: ctx.vault_key.to_string(),
+                        project_id: project_id.to_string(),
+                        file_name: disk_file.file_name.clone(),
+                        last_file_hash: disk_file.hash_hex.clone(),
+                        last_db_hash: db_snap.hash_hex.clone(),
+                        last_task_ids: db_snap.task_ids.clone(),
+                        synced_at: now_ms(),
+                    },
+                )?;
+                Ok(ReconcileOutcome::default())
+            } else {
+                // Divergent without a prior base -> follow Conflict (4) with empty base_task_ids
+                // so zero offline edits on either side are lost.
+                let empty_base_ids: HashSet<String> = HashSet::new();
+                reconcile_conflict_merge(conn, ctx, project_id, db_snap, disk_file, &empty_base_ids)
+            }
+        }
+
+        // Case 8: New vault file (`!db_exists && disk_exists && !base_exists`).
+        (None, Some(disk_file), None) => {
+            let parsed = parse_project_markdown(&disk_file.content)?;
+            let options = MarkdownUpsertOptions {
+                base_task_ids: None,
+                enforce_mass_delete_guard: true,
+            };
+            apply_markdown_upsert(conn, &parsed, &options)?;
+            finalize_new_vault_file_import(conn, ctx, &parsed.id, disk_file)
+        }
+
+        (None, None, None) => Ok(ReconcileOutcome::default()),
+    }
+}
+
+/// Resolves a Case 4 / Case 7 conflict by validating & merging disk edits using base-diff
+/// semantics, preserving the pre-merge DB markdown in `<stem>.conflict.md`, and atomically
+/// re-exporting the merged DB state.
+fn reconcile_conflict_merge(
+    conn: &Connection,
+    ctx: &mut ReconcileContext<'_>,
+    project_id: &str,
+    pre_merge_db: &DbProjectSnapshot,
+    disk_file: &DiskProjectFile,
+    base_task_ids: &HashSet<String>,
+) -> AppResult<ReconcileOutcome> {
+    // Parse disk file first; if invalid or mass-delete guard rejects, skip overwrite and
+    // preserve both DB and disk safely without creating duplicate conflict copies.
+    let parsed = parse_project_markdown(&disk_file.content)?;
+    let options = MarkdownUpsertOptions {
+        base_task_ids: Some(base_task_ids),
+        enforce_mass_delete_guard: true,
+    };
+    apply_markdown_upsert(conn, &parsed, &options)?;
+
+    // Atomically write pre-merge DB markdown snapshot to `<stem>.conflict.md` (or timestamped).
+    let conflict_path = next_conflict_copy_path(ctx.vault_dir, &disk_file.file_name);
+    write_utf8_file(&conflict_path, &pre_merge_db.markdown)?;
+
+    // Re-export merged DB state and update sync_state.
+    let merged_db = load_db_project_snapshot(conn, project_id)?
+        .ok_or_else(|| AppError::NotFound(format!("Project '{project_id}'")))?;
+    let target_path = ctx.vault_dir.join(&merged_db.target_file_name);
+    write_tracked_markdown(
+        &target_path,
+        &merged_db.markdown,
+        merged_db.hash_u64,
+        ctx.hashes,
+    )?;
+
+    let old_key = normalize_path_key(&disk_file.path);
+    let new_key = normalize_path_key(&target_path);
+    if old_key != new_key && disk_file.path.exists() {
+        let _ = fs::remove_file(&disk_file.path);
+        ctx.hashes.remove(&old_key);
+    }
+
+    upsert_sync_state(
+        conn,
+        &SyncStateRow {
+            vault_dir: ctx.vault_key.to_string(),
+            project_id: project_id.to_string(),
+            file_name: merged_db.target_file_name.clone(),
+            last_file_hash: merged_db.hash_hex.clone(),
+            last_db_hash: merged_db.hash_hex.clone(),
+            last_task_ids: merged_db.task_ids.clone(),
+            synced_at: now_ms(),
+        },
+    )?;
+
+    Ok(ReconcileOutcome {
+        db_changed: true,
+        disk_written: true,
+    })
+}
+
+/// Runs the unified 3-way reconciliation pass across all projects in `conn`, `vault_dir`, and
+/// `obsidian_sync_state`.
 ///
 /// Updates `hashes` BEFORE writing to disk so a concurrent `notify` watcher immediately
 /// recognizes TaskHUD's own write as an echo and ignores it.
+///
+/// Returns the number of vault files written during this pass.
 pub fn sync_db_to_vault_once(
     conn: &Connection,
     vault_dir: &Path,
@@ -99,96 +952,116 @@ pub fn sync_db_to_vault_once(
         ))
     })?;
 
+    let vault_key = normalize_vault_dir_key(vault_dir);
+    let db_snapshots = load_all_db_project_snapshots(conn)?;
     let existing_by_id = scan_existing_taskhud_files(vault_dir);
-    let projects = projects_repo::list_project_summaries(conn)?;
+    let sync_states = load_sync_states_for_vault(conn, &vault_key)?;
+
+    let mut all_project_ids: BTreeSet<String> = BTreeSet::new();
+    all_project_ids.extend(db_snapshots.keys().cloned());
+    all_project_ids.extend(existing_by_id.keys().cloned());
+    all_project_ids.extend(sync_states.keys().cloned());
+
+    let mut ctx = ReconcileContext {
+        vault_dir,
+        vault_key: &vault_key,
+        hashes,
+    };
     let mut files_written: usize = 0;
 
-    for project in &projects {
-        let tasks = tasks_repo::list_tasks_for_project(conn, &project.id)?;
-        let markdown = serialize_project_markdown(project, &tasks);
-        let new_hash = fnv1a64(markdown.as_bytes());
-        let target_path = vault_dir.join(project_filename(&project.name, &project.id));
-        let target_key = normalize_path_key(&target_path);
+    for project_id in all_project_ids {
+        let db_snap = db_snapshots.get(&project_id);
+        let base_row = sync_states.get(&project_id);
+        let disk_file = match existing_by_id.get(&project_id) {
+            Some(path) => read_disk_project_file(path)?,
+            None => None,
+        };
 
-        let disk_matches = fs::read(&target_path)
-            .map(|bytes| fnv1a64(&bytes) == new_hash)
-            .unwrap_or(false);
-
-        if disk_matches {
-            hashes.insert(target_key.clone(), new_hash);
-        } else {
-            // Record hash BEFORE writing to prevent our own notify event from looping back.
-            hashes.insert(target_key.clone(), new_hash);
-            write_utf8_file(&target_path, &markdown)?;
-            // Re-record canonical key after file creation so Windows canonicalize matches too.
-            let post_key = normalize_path_key(&target_path);
-            hashes.insert(post_key, new_hash);
-            files_written += 1;
-        }
-
-        // Clean up stale filename if the project was renamed inside TaskHUD.
-        if let Some(old_path) = existing_by_id.get(&project.id) {
-            let old_key = normalize_path_key(old_path);
-            let current_key = normalize_path_key(&target_path);
-            if old_key != current_key && old_path.exists() {
-                let _ = fs::remove_file(old_path);
-                hashes.remove(&old_key);
+        match reconcile_single_project(
+            conn,
+            &mut ctx,
+            &project_id,
+            db_snap,
+            disk_file.as_ref(),
+            base_row,
+        ) {
+            Ok(outcome) => {
+                if outcome.disk_written {
+                    files_written += 1;
+                }
             }
+            Err(AppError::ValidationError(msg)) => {
+                // Preserve both DB and disk safely when an individual note has invalid syntax
+                // or triggers the mass-delete guard, without blocking other projects.
+                eprintln!("[taskhud-obsidian] Skipped project '{project_id}': {msg}");
+            }
+            Err(err) => return Err(err),
         }
     }
 
     Ok(files_written)
 }
 
-/// Reads a single Markdown file and imports it into SQLite if and only if:
-/// 1. It is an existing `.md` file whose `fnv1a64` content hash differs from `hashes` (echo check).
-/// 2. It contains valid TaskHUD YAML frontmatter (`id:`).
+/// Reconciles a single Markdown file against SQLite and `obsidian_sync_state` using the same
+/// 3-way reconcile matrix as full-vault sync.
 ///
-/// Returns `Ok(true)` if SQLite was updated, or `Ok(false)` if ignored (echo or unrelated note).
+/// Returns `Ok(true)` if SQLite was updated, or `Ok(false)` if ignored (echo, unchanged,
+/// conflict copy, archive, or unrelated note).
 pub fn sync_file_to_db_once(
     conn: &mut Connection,
     file_path: &Path,
     hashes: &mut HashMap<PathBuf, u64>,
 ) -> AppResult<bool> {
-    if !is_markdown_path(file_path) || !file_path.is_file() {
+    if !is_syncable_markdown_path(file_path) || !file_path.is_file() {
         return Ok(false);
     }
 
-    let bytes = match fs::read(file_path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(AppError::DbError(format!(
-                "Failed to read Markdown file '{}': {e}",
-                file_path.display()
-            )));
-        }
+    let Some(disk_file) = read_disk_project_file(file_path)? else {
+        return Ok(false);
     };
 
-    let hash = fnv1a64(&bytes);
     let key = normalize_path_key(file_path);
-
-    if hashes.get(&key) == Some(&hash) {
+    if hashes.get(&key) == Some(&disk_file.hash_u64) {
         // Echo from our own write or unchanged file — ignore safely.
         return Ok(false);
     }
 
-    let content = String::from_utf8(bytes).map_err(|e| {
-        AppError::ValidationError(format!(
-            "Markdown file '{}' is not valid UTF-8: {e}",
-            file_path.display()
-        ))
-    })?;
-
-    if !has_taskhud_frontmatter(&content) {
+    if !has_taskhud_frontmatter(&disk_file.content) {
         return Ok(false);
     }
 
-    let parsed = parse_project_markdown(&content)?;
-    upsert_parsed_markdown_project(conn, &parsed)?;
-    hashes.insert(key, hash);
+    let project_id = match extract_frontmatter_project_id(&disk_file.content) {
+        Some(id) => id,
+        None => return Ok(false),
+    };
 
-    Ok(true)
+    let vault_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let vault_key = normalize_vault_dir_key(vault_dir);
+    let db_snap = load_db_project_snapshot(conn, &project_id)?;
+    let base_row = load_sync_state(conn, &vault_key, &project_id)?;
+    let mut ctx = ReconcileContext {
+        vault_dir,
+        vault_key: &vault_key,
+        hashes,
+    };
+
+    let outcome = if db_snap.is_none() && base_row.is_none() {
+        // Case 8: New vault file — reuse `upsert_parsed_markdown_project` directly.
+        let parsed = parse_project_markdown(&disk_file.content)?;
+        upsert_parsed_markdown_project(conn, &parsed)?;
+        finalize_new_vault_file_import(conn, &mut ctx, &parsed.id, &disk_file)?
+    } else {
+        reconcile_single_project(
+            conn,
+            &mut ctx,
+            &project_id,
+            db_snap.as_ref(),
+            Some(&disk_file),
+            base_row.as_ref(),
+        )?
+    };
+
+    Ok(outcome.db_changed)
 }
 
 /// Live 2-way background mirror between TaskHUD's SQLite WAL database and an Obsidian Vault folder.
@@ -196,6 +1069,7 @@ pub struct ObsidianMirror {
     vault_dir: PathBuf,
     db_path: PathBuf,
     stop_flag: Arc<AtomicBool>,
+    sync_lock: Arc<Mutex<()>>,
     last_hashes: Arc<Mutex<HashMap<PathBuf, u64>>>,
     last_synced_at: Arc<Mutex<Option<i64>>>,
     watcher: Option<RecommendedWatcher>,
@@ -204,8 +1078,8 @@ pub struct ObsidianMirror {
 
 impl ObsidianMirror {
     /// Starts the 2-way Obsidian mirror:
-    /// 1. Ensures `vault_dir` exists and runs an initial reconciliation pass (importing any
-    ///    new/newer TaskHUD `.md` files and exporting DB state to the vault).
+    /// 1. Ensures `vault_dir` exists and runs an initial 3-way reconciliation pass against
+    ///    `obsidian_sync_state`.
     /// 2. Starts a `notify::recommended_watcher` with a `400ms` debounce worker thread.
     /// 3. Watches `PRAGMA data_version` on the SQLite WAL database to push external Desktop/CLI/MCP
     ///    writes back into the vault automatically.
@@ -218,11 +1092,15 @@ impl ObsidianMirror {
         })?;
 
         let mut conn = open_mirror_connection(&db_path)?;
+        let sync_lock = Arc::new(Mutex::new(()));
         let last_hashes = Arc::new(Mutex::new(HashMap::new()));
         let last_synced_at = Arc::new(Mutex::new(None));
 
-        // Initial 2-way reconciliation pass before watching for live deltas.
+        // Initial 3-way reconciliation pass before watching for live deltas.
         {
+            let _sync_guard = sync_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut hashes = last_hashes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -247,7 +1125,7 @@ impl ObsidianMirror {
                         return;
                     }
                     for path in event.paths {
-                        if is_markdown_path(&path) {
+                        if is_syncable_markdown_path(&path) {
                             let _ = tx.send(path);
                         }
                     }
@@ -268,6 +1146,7 @@ impl ObsidianMirror {
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop_flag);
+        let thread_sync_lock = Arc::clone(&sync_lock);
         let thread_hashes = Arc::clone(&last_hashes);
         let thread_synced_at = Arc::clone(&last_synced_at);
         let thread_vault = vault_dir.clone();
@@ -280,6 +1159,7 @@ impl ObsidianMirror {
                     thread_vault,
                     rx,
                     thread_stop,
+                    thread_sync_lock,
                     thread_hashes,
                     thread_synced_at,
                 );
@@ -294,6 +1174,7 @@ impl ObsidianMirror {
             vault_dir,
             db_path,
             stop_flag,
+            sync_lock,
             last_hashes,
             last_synced_at,
             watcher: Some(watcher),
@@ -302,6 +1183,9 @@ impl ObsidianMirror {
     }
 
     /// Signals the background watcher loop to stop cleanly.
+    ///
+    /// Preserves `obsidian_sync_state` rows in SQLite so offline project deletions and edits
+    /// are still reconciled accurately on restart.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
     }
@@ -334,8 +1218,12 @@ impl ObsidianMirror {
         &self.db_path
     }
 
-    /// Forces an immediate DB -> Vault synchronization pass.
+    /// Forces an immediate 3-way synchronization pass serialized against the background watcher.
     pub fn sync_now(&self) -> AppResult<usize> {
+        let _sync_guard = self
+            .sync_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let conn = open_mirror_connection(&self.db_path)?;
         let written = {
             let mut hashes = self
@@ -373,57 +1261,11 @@ fn open_mirror_connection(db_path: &Path) -> AppResult<Connection> {
     Ok(conn)
 }
 
-fn file_mtime_ms(path: &Path) -> i64 {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 fn initial_reconcile(
     conn: &mut Connection,
     vault_dir: &Path,
     hashes: &mut HashMap<PathBuf, u64>,
 ) -> AppResult<()> {
-    let db_projects: HashMap<String, i64> = projects_repo::list_project_summaries(conn)?
-        .into_iter()
-        .map(|p| (p.id, p.updated_at))
-        .collect();
-
-    let mut md_paths: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = fs::read_dir(vault_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && is_markdown_path(&path) {
-                md_paths.push(path);
-            }
-        }
-    }
-    md_paths.sort();
-
-    // Import TaskHUD Markdown files that are either missing from SQLite or newer on disk than in SQLite.
-    for path in md_paths {
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
-        if !has_taskhud_frontmatter(&content) {
-            continue;
-        }
-        let Ok(parsed) = parse_project_markdown(&content) else {
-            continue;
-        };
-        let should_import = match db_projects.get(&parsed.id) {
-            None => true,
-            Some(&db_updated_at) => file_mtime_ms(&path) > db_updated_at,
-        };
-        if should_import {
-            let _ = sync_file_to_db_once(conn, &path, hashes);
-        }
-    }
-
-    // Export any remaining/updated DB state to the vault and populate content hashes.
     sync_db_to_vault_once(conn, vault_dir, hashes)?;
     Ok(())
 }
@@ -433,6 +1275,7 @@ fn run_mirror_loop(
     vault_dir: PathBuf,
     rx: mpsc::Receiver<PathBuf>,
     stop_flag: Arc<AtomicBool>,
+    sync_lock: Arc<Mutex<()>>,
     last_hashes: Arc<Mutex<HashMap<PathBuf, u64>>>,
     last_synced_at: Arc<Mutex<Option<i64>>>,
 ) {
@@ -445,9 +1288,13 @@ fn run_mirror_loop(
     while !stop_flag.load(Ordering::SeqCst) {
         match rx.recv_timeout(Duration::from_millis(POLL_TICK_MS)) {
             Ok(path) => {
-                pending_files.insert(path, Instant::now());
+                if is_syncable_markdown_path(&path) {
+                    pending_files.insert(path, Instant::now());
+                }
                 while let Ok(more_path) = rx.try_recv() {
-                    pending_files.insert(more_path, Instant::now());
+                    if is_syncable_markdown_path(&more_path) {
+                        pending_files.insert(more_path, Instant::now());
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -458,7 +1305,7 @@ fn run_mirror_loop(
             break;
         }
 
-        // Flush debounced file edits into SQLite.
+        // Flush debounced file edits into SQLite under the shared sync mutex.
         let now_instant = Instant::now();
         let ready_paths: Vec<PathBuf> = pending_files
             .iter()
@@ -469,6 +1316,9 @@ fn run_mirror_loop(
         for path in ready_paths {
             pending_files.remove(&path);
             let changed = {
+                let _sync_guard = sync_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let mut hashes = last_hashes
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -482,13 +1332,16 @@ fn run_mirror_loop(
             }
         }
 
-        // Detect external SQLite WAL commits via `PRAGMA data_version` and push to vault.
+        // Detect external SQLite WAL commits via `PRAGMA data_version` and reconcile with vault.
         if now_instant.duration_since(last_db_check) >= db_check_interval {
             last_db_check = now_instant;
             if let Ok(current_ver) = db::get_data_version(&conn) {
                 if current_ver != last_data_version {
                     last_data_version = current_ver;
                     let written = {
+                        let _sync_guard = sync_lock
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         let mut hashes = last_hashes
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());

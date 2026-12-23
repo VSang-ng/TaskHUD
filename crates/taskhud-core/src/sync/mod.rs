@@ -11,5 +11,6 @@ pub use markdown::{
     ParsedMarkdownProject, ParsedMarkdownTask,
 };
 pub use obsidian_mirror::{
-    fnv1a64, sync_db_to_vault_once, sync_file_to_db_once, ObsidianMirror, DEFAULT_DEBOUNCE_MS,
+    fnv1a64, is_syncable_markdown_path, sync_db_to_vault_once, sync_file_to_db_once,
+    ObsidianMirror, ARCHIVE_DIR_NAME, DEFAULT_DEBOUNCE_MS,
 };
