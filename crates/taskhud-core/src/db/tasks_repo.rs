@@ -50,6 +50,20 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<TaskDto> {
     })
 }
 
+/// Fetches a single task by ID, returning `Ok(None)` if it does not exist.
+pub fn get_task_by_id(conn: &Connection, id: &str) -> AppResult<Option<TaskDto>> {
+    conn.query_row(
+        "SELECT id, project_id, title, description, is_done, is_pinned_next, sort_order,
+                created_at, updated_at, completed_at
+         FROM tasks
+         WHERE id = ?1",
+        params![id],
+        row_to_task,
+    )
+    .optional()
+    .map_err(AppError::from)
+}
+
 /// Returns the single Next Action for a project (`is_pinned_next DESC, sort_order ASC, created_at ASC`).
 pub fn get_next_action(conn: &Connection, project_id: &str) -> AppResult<Option<TaskDto>> {
     conn.query_row(
@@ -91,7 +105,7 @@ pub fn list_tasks_for_project(conn: &Connection, project_id: &str) -> AppResult<
 }
 
 pub fn create_task(conn: &mut Connection, project_id: &str, title: &str) -> AppResult<TaskDto> {
-    create_task_with_description(conn, project_id, title, "")
+    create_task_with_options(conn, project_id, title, None, false)
 }
 
 pub fn create_task_with_description(
@@ -100,8 +114,20 @@ pub fn create_task_with_description(
     title: &str,
     description: &str,
 ) -> AppResult<TaskDto> {
+    create_task_with_options(conn, project_id, title, Some(description), false)
+}
+
+/// Atomically creates a new open task in `project_id`, optionally pinning it as the project's
+/// Next Action (unpinning any previously pinned open task in the same `IMMEDIATE` transaction).
+pub fn create_task_with_options(
+    conn: &mut Connection,
+    project_id: &str,
+    title: &str,
+    description: Option<&str>,
+    pin_as_next: bool,
+) -> AppResult<TaskDto> {
     let valid_title = validate_task_title(title)?;
-    let valid_description = validate_task_description(description)?;
+    let valid_description = validate_task_description(description.unwrap_or(""))?;
     let id = Uuid::new_v4().to_string();
     let now = now_ms();
 
@@ -130,10 +156,29 @@ pub fn create_task_with_description(
         |row| row.get(0),
     )?;
 
+    if pin_as_next {
+        tx.execute(
+            "UPDATE tasks
+             SET is_pinned_next = 0, updated_at = ?2
+             WHERE project_id = ?1 AND is_done = 0 AND is_pinned_next = 1",
+            params![project_id, now],
+        )?;
+    }
+
+    let pinned_flag: i64 = if pin_as_next { 1 } else { 0 };
+
     tx.execute(
         "INSERT INTO tasks (id, project_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
-         VALUES (?1, ?2, ?3, ?4, 0, 0, ?5, ?6, ?6, NULL)",
-        params![id, project_id, valid_title, valid_description, sort_order, now],
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?7, NULL)",
+        params![
+            id,
+            project_id,
+            valid_title,
+            valid_description,
+            pinned_flag,
+            sort_order,
+            now
+        ],
     )?;
 
     tx.execute(
@@ -149,7 +194,7 @@ pub fn create_task_with_description(
         title: valid_title,
         description: valid_description,
         is_done: false,
-        is_pinned_next: false,
+        is_pinned_next: pin_as_next,
         sort_order,
         created_at: now,
         updated_at: now,
@@ -277,19 +322,32 @@ pub fn toggle_task_done(
     let now = now_ms();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let existing: Option<(String, i64)> = tx
+    let existing: Option<(String, i64, i64)> = tx
         .query_row(
-            "SELECT project_id, is_pinned_next FROM tasks WHERE id = ?1",
+            "SELECT project_id, is_done, is_pinned_next FROM tasks WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
 
-    let Some((project_id, cur_pinned)) = existing else {
+    let Some((project_id, cur_done, cur_pinned)) = existing else {
         return Err(AppError::NotFound(format!("Task '{id}' not found")));
     };
 
     let previous_was_pinned = cur_pinned != 0;
+
+    // Idempotency guard: avoid mutating completed_at/updated_at when retrying a no-op transition.
+    if (is_done && cur_done != 0) || (!is_done && cur_done == 0 && !restore_pinned) {
+        drop(tx);
+        let project = projects_repo::get_project_summary(conn, &project_id)?;
+        let tasks = list_tasks_for_project(conn, &project_id)?;
+
+        return Ok(ProjectDetailUpdateDto {
+            project,
+            tasks,
+            previous_was_pinned,
+        });
+    }
 
     if is_done {
         tx.execute(
@@ -667,5 +725,101 @@ mod tests {
             update_task_details(&mut conn, "missing-task-id", None, Some("notes")),
             Err(AppError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn create_task_with_options_pins_atomically_and_rolls_back_on_missing_project() {
+        let mut conn = open_test_db();
+        let project = projects_repo::create_project(&mut conn, "Atomic", "#F59E0B").expect("proj");
+
+        let t1 = create_task_with_options(&mut conn, &project.id, "Initial pinned", None, true)
+            .expect("create first pinned task");
+        assert!(t1.is_pinned_next);
+        assert_eq!(t1.description, "");
+
+        let t2 = create_task_with_options(
+            &mut conn,
+            &project.id,
+            "Urgent replacement",
+            Some("Line 1\r\nLine 2"),
+            true,
+        )
+        .expect("create second pinned task");
+        assert!(t2.is_pinned_next);
+        assert_eq!(t2.description, "Line 1\nLine 2");
+
+        let tasks = list_tasks_for_project(&conn, &project.id).expect("list tasks");
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.iter().filter(|t| t.is_pinned_next).count(), 1);
+        assert_eq!(tasks[0].id, t2.id);
+        assert!(tasks[0].is_pinned_next);
+        assert!(
+            !tasks
+                .iter()
+                .find(|t| t.id == t1.id)
+                .expect("find t1")
+                .is_pinned_next
+        );
+
+        let next = get_next_action(&conn, &project.id)
+            .expect("next action")
+            .expect("some next");
+        assert_eq!(next.id, t2.id);
+
+        // Nonexistent project fails cleanly without leaving partial state or mutating existing pins.
+        let err =
+            create_task_with_options(&mut conn, "nonexistent-project", "Orphan", Some("x"), true);
+        assert!(matches!(err, Err(AppError::NotFound(_))));
+
+        let tasks_after = list_tasks_for_project(&conn, &project.id).expect("list tasks after");
+        assert_eq!(tasks_after.len(), 2);
+        assert_eq!(tasks_after[0].id, t2.id);
+        assert!(tasks_after[0].is_pinned_next);
+    }
+
+    #[test]
+    fn toggle_task_done_is_idempotent_and_preserves_timestamps() {
+        let mut conn = open_test_db();
+        let project = projects_repo::create_project(&mut conn, "Idem", "#10B981").expect("proj");
+
+        let t1 = create_task(&mut conn, &project.id, "Complete once").expect("t1");
+        let t2 = create_task(&mut conn, &project.id, "Stay open").expect("t2");
+
+        let first_done = toggle_task_done(&mut conn, &t1.id, true, false).expect("first complete");
+        let done_t1 = first_done
+            .tasks
+            .iter()
+            .find(|t| t.id == t1.id)
+            .expect("done t1");
+        let orig_completed_at = done_t1.completed_at.expect("completed_at set");
+        let orig_task_updated_at = done_t1.updated_at;
+        let orig_project_updated_at = first_done.project.updated_at;
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+
+        // Retrying toggle_task_done(true) is a no-op and preserves original timestamps.
+        let second_done =
+            toggle_task_done(&mut conn, &t1.id, true, false).expect("second complete");
+        let done_t1_again = second_done
+            .tasks
+            .iter()
+            .find(|t| t.id == t1.id)
+            .expect("done t1 again");
+        assert_eq!(done_t1_again.completed_at, Some(orig_completed_at));
+        assert_eq!(done_t1_again.updated_at, orig_task_updated_at);
+        assert_eq!(second_done.project.updated_at, orig_project_updated_at);
+
+        // Calling toggle_task_done(false, false) on an already-open task is also a no-op.
+        let orig_t2_updated = t2.updated_at;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let reopen_noop =
+            toggle_task_done(&mut conn, &t2.id, false, false).expect("reopen already open");
+        let t2_after = reopen_noop
+            .tasks
+            .iter()
+            .find(|t| t.id == t2.id)
+            .expect("t2 after");
+        assert!(!t2_after.is_done);
+        assert_eq!(t2_after.updated_at, orig_t2_updated);
     }
 }
