@@ -1,10 +1,12 @@
+use std::io::ErrorKind;
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection, TransactionBehavior};
+use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 
-pub const LATEST_VERSION: i32 = 2;
+pub const LATEST_VERSION: i32 = 3;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -54,6 +56,22 @@ ALTER TABLE tasks
     ADD COLUMN description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 4000);
 "#;
 
+const SCHEMA_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS obsidian_sync_state (
+    vault_dir      TEXT NOT NULL,
+    project_id     TEXT NOT NULL,
+    file_name      TEXT NOT NULL,
+    last_file_hash TEXT NOT NULL,
+    last_db_hash   TEXT NOT NULL,
+    last_task_ids  TEXT NOT NULL DEFAULT '[]',
+    synced_at      INTEGER NOT NULL,
+    PRIMARY KEY (vault_dir, project_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_obsidian_sync_state_vault_file
+    ON obsidian_sync_state(vault_dir, file_name);
+"#;
+
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> AppResult<bool> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
@@ -66,8 +84,9 @@ fn table_has_column(conn: &Connection, table: &str, column: &str) -> AppResult<b
 }
 
 /// Checks `PRAGMA user_version`, backs up an existing on-disk DB before version upgrades,
-/// and applies pending schema migrations atomically.
+/// and applies pending schema migrations atomically under an `IMMEDIATE` write transaction.
 pub fn run_migrations(conn: &mut Connection, db_path: Option<&Path>) -> AppResult<()> {
+    // Fast-path version check to avoid acquiring a write lock or taking backups when up to date.
     let current_ver: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
 
     if current_ver > LATEST_VERSION {
@@ -80,28 +99,47 @@ pub fn run_migrations(conn: &mut Connection, db_path: Option<&Path>) -> AppResul
         return Ok(());
     }
 
+    // Take pre-migration backup outside the transaction (SQLite forbids VACUUM INTO inside a tx).
     if current_ver > 0 && current_ver < LATEST_VERSION {
         if let Some(path) = db_path {
             backup_database_file(conn, path, current_ver)?;
         }
     }
 
-    if current_ver < 1 {
-        let tx = conn.transaction()?;
-        tx.execute_batch(SCHEMA_V1_SQL)?;
-        tx.execute_batch("PRAGMA user_version = 1;")?;
-        tx.commit()?;
+    // Serialize upgrades across concurrent processes/threads with an IMMEDIATE write lock
+    // and re-read PRAGMA user_version inside the transaction to avoid double-applying DDL.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let tx_ver: i32 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+
+    if tx_ver > LATEST_VERSION {
+        return Err(AppError::DbError(format!(
+            "Database schema version {tx_ver} is newer than supported version {LATEST_VERSION}"
+        )));
     }
 
-    if current_ver < 2 {
-        let tx = conn.transaction()?;
+    if tx_ver == LATEST_VERSION {
+        tx.commit()?;
+        return Ok(());
+    }
+
+    if tx_ver < 1 {
+        tx.execute_batch(SCHEMA_V1_SQL)?;
+        tx.execute_batch("PRAGMA user_version = 1;")?;
+    }
+
+    if tx_ver < 2 {
         if !table_has_column(&tx, "tasks", "description")? {
             tx.execute_batch(SCHEMA_V2_SQL)?;
         }
         tx.execute_batch("PRAGMA user_version = 2;")?;
-        tx.commit()?;
     }
 
+    if tx_ver < 3 {
+        tx.execute_batch(SCHEMA_V3_SQL)?;
+        tx.execute_batch("PRAGMA user_version = 3;")?;
+    }
+
+    tx.commit()?;
     Ok(())
 }
 
@@ -110,23 +148,68 @@ fn backup_database_file(conn: &Connection, db_path: &Path, old_ver: i32) -> AppR
         return Ok(());
     }
 
-    // Flush WAL frames into the main DB file prior to copying when possible.
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-
     let file_name = db_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("taskhud.db");
     let backup_path = db_path.with_file_name(format!("{file_name}.bak.{old_ver}"));
 
-    std::fs::copy(db_path, &backup_path).map_err(|e| {
+    // Avoid redundant VACUUM INTO and never overwrite an existing pre-migration backup.
+    if backup_path.exists() {
+        return Ok(());
+    }
+
+    let tmp_path =
+        db_path.with_file_name(format!("{file_name}.bak.{old_ver}.tmp.{}", Uuid::new_v4()));
+    let tmp_path_str = tmp_path.to_str().ok_or_else(|| {
         AppError::DbError(format!(
-            "Failed to backup database to '{}': {e}",
-            backup_path.display()
+            "Failed to backup database: backup path '{}' is not valid UTF-8",
+            tmp_path.display()
         ))
     })?;
 
-    Ok(())
+    if let Err(err) = conn.execute("VACUUM INTO ?1", params![tmp_path_str]) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(AppError::DbError(format!(
+            "Failed to backup database to '{}': {err}",
+            backup_path.display()
+        )));
+    }
+
+    promote_backup_if_absent(&tmp_path, &backup_path)
+}
+
+fn promote_backup_if_absent(tmp_path: &Path, backup_path: &Path) -> AppResult<()> {
+    match std::fs::hard_link(tmp_path, backup_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            // Another concurrent process already created the pre-migration backup;
+            // keep it untouched and discard our temp file.
+            let _ = std::fs::remove_file(tmp_path);
+            Ok(())
+        }
+        Err(_) => {
+            // Fallback for filesystems without hard-link support (e.g. FAT32/exFAT).
+            if backup_path.exists() {
+                let _ = std::fs::remove_file(tmp_path);
+                return Ok(());
+            }
+            if let Err(rename_err) = std::fs::rename(tmp_path, backup_path) {
+                let _ = std::fs::remove_file(tmp_path);
+                if backup_path.exists() {
+                    return Ok(());
+                }
+                return Err(AppError::DbError(format!(
+                    "Failed to finalize database backup at '{}': {rename_err}",
+                    backup_path.display()
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -140,7 +223,26 @@ mod tests {
         let ver: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read user_version");
+        assert_eq!(ver, 3);
         assert_eq!(ver, LATEST_VERSION);
+
+        let sync_table_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'obsidian_sync_state'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check obsidian_sync_state table");
+        assert_eq!(sync_table_exists, 1);
+
+        let sync_index_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_obsidian_sync_state_vault_file'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check idx_obsidian_sync_state_vault_file index");
+        assert_eq!(sync_index_exists, 1);
 
         run_migrations(&mut conn, None).expect("re-running migrations is a no-op");
         let ver_after: i32 = conn
@@ -204,6 +306,99 @@ mod tests {
     }
 
     #[test]
+    fn backup_database_file_uses_vacuum_into_with_active_wal_reader_snapshot() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("taskhud_mig_vacuum_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("taskhud.db");
+
+        {
+            let conn_a = Connection::open(&db_path).expect("open conn A");
+            configure_connection(&conn_a).expect("configure conn A");
+            conn_a
+                .execute_batch(
+                    "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+                     INSERT INTO items (id, label) VALUES (1, 'initial-row');",
+                )
+                .expect("seed items");
+
+            // Connection B holds an open WAL read snapshot, blocking WAL checkpoint truncation.
+            let conn_b = Connection::open(&db_path).expect("open conn B");
+            configure_connection(&conn_b).expect("configure conn B");
+            conn_b
+                .execute_batch("BEGIN DEFERRED;")
+                .expect("begin read tx");
+            let snapshot_count: i64 = conn_b
+                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                .expect("pin WAL read snapshot");
+            assert_eq!(snapshot_count, 1);
+
+            // Connection A commits a new row that lives strictly in the WAL while B holds its snapshot.
+            conn_a
+                .execute(
+                    "INSERT INTO items (id, label) VALUES (2, 'committed-during-wal-snapshot')",
+                    [],
+                )
+                .expect("commit row 2 on conn A");
+
+            // Run backup while B still holds its read snapshot.
+            backup_database_file(&conn_a, &db_path, 1).expect("VACUUM INTO backup must succeed");
+
+            let expected_bak = temp_dir.join("taskhud.db.bak.1");
+            assert!(expected_bak.is_file(), "backup file must exist");
+
+            // No leftover .tmp.<uuid> files in temp_dir.
+            let leftover_tmps: Vec<_> = std::fs::read_dir(&temp_dir)
+                .expect("read temp dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+                .collect();
+            assert!(
+                leftover_tmps.is_empty(),
+                "Expected no leftover .tmp files, found: {leftover_tmps:?}"
+            );
+
+            // Open the standalone backup DB and verify integrity + latest committed row.
+            let bak_conn = Connection::open(&expected_bak).expect("open backup db");
+            let integrity: String = bak_conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .expect("run PRAGMA integrity_check on backup");
+            assert_eq!(integrity, "ok");
+
+            let latest_label: String = bak_conn
+                .query_row("SELECT label FROM items WHERE id = 2", [], |row| row.get(0))
+                .expect("latest committed row must be present in VACUUM INTO backup");
+            assert_eq!(latest_label, "committed-during-wal-snapshot");
+            drop(bak_conn);
+
+            // Further writes + a second backup call for the same version must NOT overwrite the existing backup.
+            conn_a
+                .execute(
+                    "INSERT INTO items (id, label) VALUES (3, 'post-backup-row')",
+                    [],
+                )
+                .expect("insert row 3");
+            backup_database_file(&conn_a, &db_path, 1)
+                .expect("repeat backup call must preserve existing .bak");
+
+            let bak_conn_after = Connection::open(&expected_bak).expect("re-open backup db");
+            let row_count_after: i64 = bak_conn_after
+                .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))
+                .expect("count backup rows");
+            assert_eq!(
+                row_count_after, 2,
+                "Existing pre-migration backup must not be overwritten"
+            );
+
+            conn_b
+                .execute_batch("COMMIT;")
+                .expect("release conn B snapshot");
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
     fn migration_v1_to_v2_creates_backup_preserves_tasks_and_persists_description() {
         let temp_dir =
             std::env::temp_dir().join(format!("taskhud_mig_v1_v2_{}", uuid::Uuid::new_v4()));
@@ -254,7 +449,17 @@ mod tests {
             let ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("read user_version after migration");
-            assert_eq!(ver, 2);
+            assert_eq!(ver, 3);
+            assert_eq!(ver, LATEST_VERSION);
+
+            let sync_table_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'obsidian_sync_state'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("check obsidian_sync_state exists after v1 -> v3");
+            assert_eq!(sync_table_exists, 1);
 
             let tasks =
                 crate::db::tasks_repo::list_tasks_for_project(&conn, "p-live").expect("list tasks");
@@ -281,9 +486,224 @@ mod tests {
                 crate::db::tasks_repo::list_tasks_for_project(&conn, "p-live").expect("reload");
             assert_eq!(reloaded[0].description, "Line 1\nLine 2 with details");
 
-            // Re-running migrations at v2 is a safe idempotent no-op.
-            run_migrations(&mut conn, Some(&db_path)).expect("idempotent v2 rerun");
+            // Re-running migrations at latest version is a safe idempotent no-op.
+            run_migrations(&mut conn, Some(&db_path)).expect("idempotent latest rerun");
         }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn migration_v2_to_v3_creates_backup_preserves_data_and_sync_state_survives_project_delete() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("taskhud_mig_v2_v3_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("taskhud.db");
+
+        {
+            let mut conn = Connection::open(&db_path).expect("open temp v2 db");
+            configure_connection(&conn).expect("configure v2 db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1 schema");
+            conn.execute_batch(SCHEMA_V2_SQL).expect("apply v2 schema");
+            conn.execute_batch("PRAGMA user_version = 2;")
+                .expect("set user_version = 2");
+
+            let now = 1_700_000_000_000i64;
+            conn.execute(
+                "INSERT INTO projects (id, name, color, status, context_note, sort_order, created_at, updated_at)
+                 VALUES ('p-v2', 'Obsidian Synced', '#38BDF8', 'active', 'vault note', 0, ?1, ?1)",
+                [now],
+            )
+            .expect("insert v2 project");
+            conn.execute(
+                "INSERT INTO tasks (id, project_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
+                 VALUES ('t-v2', 'p-v2', 'Existing v2 task', 'Detailed v2 notes', 0, 1, 100, ?1, ?1, NULL)",
+                [now],
+            )
+            .expect("insert v2 task");
+
+            run_migrations(&mut conn, Some(&db_path)).expect("run v2 -> v3 migration");
+
+            let expected_bak = temp_dir.join("taskhud.db.bak.2");
+            assert!(
+                expected_bak.is_file(),
+                "Automatic backup taskhud.db.bak.2 must exist before v2 -> v3 migration"
+            );
+            let bak_conn = Connection::open(&expected_bak).expect("open v2 backup");
+            let bak_integrity: String = bak_conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .expect("backup integrity check");
+            assert_eq!(bak_integrity, "ok");
+            let bak_ver: i32 = bak_conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("read backup user_version");
+            assert_eq!(bak_ver, 2);
+            drop(bak_conn);
+
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("read migrated user_version");
+            assert_eq!(ver, 3);
+
+            // Existing v2 data + description preserved.
+            let tasks =
+                crate::db::tasks_repo::list_tasks_for_project(&conn, "p-v2").expect("list tasks");
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].title, "Existing v2 task");
+            assert_eq!(tasks[0].description, "Detailed v2 notes");
+
+            // obsidian_sync_state must NOT have a foreign key ON DELETE CASCADE on project_id.
+            let fk_count: i64 = {
+                let mut stmt = conn
+                    .prepare("PRAGMA foreign_key_list(obsidian_sync_state)")
+                    .expect("prepare foreign_key_list");
+                stmt.query_map([], |_row| Ok(()))
+                    .expect("query foreign_key_list")
+                    .count() as i64
+            };
+            assert_eq!(
+                fk_count, 0,
+                "obsidian_sync_state must not declare foreign key constraints"
+            );
+
+            // Insert a sync state row relying on DEFAULT '[]' for last_task_ids.
+            conn.execute(
+                "INSERT INTO obsidian_sync_state (vault_dir, project_id, file_name, last_file_hash, last_db_hash, synced_at)
+                 VALUES (?1, 'p-v2', 'Obsidian Synced.md', 'filehash1', 'dbhash1', ?2)",
+                params!["D:\\Vault", now],
+            )
+            .expect("insert obsidian_sync_state row");
+
+            let default_task_ids: String = conn
+                .query_row(
+                    "SELECT last_task_ids FROM obsidian_sync_state WHERE vault_dir = ?1 AND project_id = 'p-v2'",
+                    params!["D:\\Vault"],
+                    |row| row.get(0),
+                )
+                .expect("read default last_task_ids");
+            assert_eq!(default_task_ids, "[]");
+
+            // Deleting the project must leave obsidian_sync_state row intact so mirror sync can detect deletion.
+            crate::db::projects_repo::delete_project(&mut conn, "p-v2").expect("delete project");
+
+            let surviving_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM obsidian_sync_state WHERE vault_dir = ?1 AND project_id = 'p-v2'",
+                    params!["D:\\Vault"],
+                    |row| row.get(0),
+                )
+                .expect("count surviving sync state rows");
+            assert_eq!(
+                surviving_rows, 1,
+                "obsidian_sync_state row must survive project deletion"
+            );
+
+            // Re-running migrations at v3 is a no-op and does not create .bak.3.
+            run_migrations(&mut conn, Some(&db_path)).expect("idempotent v3 rerun");
+            assert!(
+                !temp_dir.join("taskhud.db.bak.3").exists(),
+                "No unnecessary backup should be created when already at LATEST_VERSION"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn concurrent_run_migrations_serializes_without_busy_snapshot() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("taskhud_mig_race_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("taskhud.db");
+
+        // Prepare an on-disk v1 WAL database with realistic data.
+        {
+            let conn = Connection::open(&db_path).expect("open v1 db");
+            configure_connection(&conn).expect("configure v1 db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1 schema");
+            conn.execute_batch("PRAGMA user_version = 1;")
+                .expect("set user_version = 1");
+            let now = 1_700_000_000_000i64;
+            conn.execute(
+                "INSERT INTO projects (id, name, color, status, context_note, sort_order, created_at, updated_at)
+                 VALUES ('p-race', 'Concurrent Project', '#F59E0B', 'active', '', 0, ?1, ?1)",
+                [now],
+            )
+            .expect("insert project");
+            conn.execute(
+                "INSERT INTO tasks (id, project_id, title, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
+                 VALUES ('t-race', 'p-race', 'Concurrent task', 0, 1, 100, ?1, ?1, NULL)",
+                [now],
+            )
+            .expect("insert task");
+        }
+
+        const THREAD_COUNT: usize = 4;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREAD_COUNT));
+        let mut handles = Vec::with_capacity(THREAD_COUNT);
+
+        for _ in 0..THREAD_COUNT {
+            let path = db_path.clone();
+            let bar = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || -> AppResult<()> {
+                let mut conn = Connection::open(&path)?;
+                configure_connection(&conn)?;
+                bar.wait();
+                run_migrations(&mut conn, Some(&path))
+            }));
+        }
+
+        for handle in handles {
+            let res = handle.join().expect("migration thread must not panic");
+            assert!(
+                res.is_ok(),
+                "Concurrent run_migrations must succeed without SQLITE_BUSY_SNAPSHOT, got: {res:?}"
+            );
+        }
+
+        {
+            let conn = Connection::open(&db_path).expect("open migrated db");
+            configure_connection(&conn).expect("configure migrated db");
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("read migrated user_version");
+            assert_eq!(ver, 3);
+            assert_eq!(ver, LATEST_VERSION);
+
+            let tasks =
+                crate::db::tasks_repo::list_tasks_for_project(&conn, "p-race").expect("list tasks");
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].title, "Concurrent task");
+
+            let expected_bak = temp_dir.join("taskhud.db.bak.1");
+            assert!(
+                expected_bak.is_file(),
+                "Pre-migration backup taskhud.db.bak.1 must exist"
+            );
+
+            let bak_conn = Connection::open(&expected_bak).expect("open backup db");
+            let integrity: String = bak_conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .expect("backup integrity_check");
+            assert_eq!(integrity, "ok");
+            let bak_ver: i32 = bak_conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("read backup user_version");
+            assert_eq!(
+                bak_ver, 1,
+                "Pre-migration backup must preserve original v1 schema and not be overwritten"
+            );
+        }
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&temp_dir)
+            .expect("read temp dir")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "Expected no leftover .tmp files, found: {leftover_tmps:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

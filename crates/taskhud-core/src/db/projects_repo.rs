@@ -470,9 +470,11 @@ pub fn delete_project(conn: &mut Connection, id: &str) -> AppResult<ProjectDelet
 }
 
 pub fn set_active_project(conn: &mut Connection, id: &str) -> AppResult<ProjectDetailDto> {
-    let project = get_project_summary(conn, id)?;
-    settings_repo::save_active_project_id(conn, Some(id))?;
-    let tasks = tasks_repo::list_tasks_for_project(conn, id)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let project = get_project_summary(&tx, id)?;
+    settings_repo::save_active_project_id(&tx, Some(id))?;
+    let tasks = tasks_repo::list_tasks_for_project(&tx, id)?;
+    tx.commit()?;
     Ok(ProjectDetailDto { project, tasks })
 }
 
@@ -573,5 +575,38 @@ mod tests {
         let updated =
             update_project_context(&mut conn, &created.id, "src/lib.rs:42").expect("valid context");
         assert_eq!(updated.context_note, "src/lib.rs:42");
+    }
+
+    #[test]
+    fn set_active_project_updates_atomically_and_rejects_missing_project() {
+        let mut conn = open_test_db();
+
+        let p1 = create_project(&mut conn, "Alpha", "#F59E0B").expect("create p1");
+        let p2 = create_project(&mut conn, "Beta", "#38BDF8").expect("create p2");
+        let task = tasks_repo::create_task(&mut conn, &p2.id, "Ship v3").expect("create task");
+
+        let detail = set_active_project(&mut conn, &p2.id).expect("set p2 active");
+        assert_eq!(detail.project.id, p2.id);
+        assert_eq!(detail.tasks.len(), 1);
+        assert_eq!(detail.tasks[0].id, task.id);
+
+        let settings = settings_repo::get_all_settings(&conn).expect("read settings");
+        assert_eq!(settings.active_project_id.as_deref(), Some(p2.id.as_str()));
+
+        // Setting a nonexistent project must return NotFound and leave active_project_id untouched.
+        let err = set_active_project(&mut conn, "missing-project-id")
+            .expect_err("nonexistent project must fail");
+        assert!(
+            matches!(err, AppError::NotFound(_)),
+            "expected AppError::NotFound, got: {err:?}"
+        );
+
+        let settings_after = settings_repo::get_all_settings(&conn).expect("read settings after");
+        assert_eq!(
+            settings_after.active_project_id.as_deref(),
+            Some(p2.id.as_str()),
+            "active_project_id must remain unchanged after failed set_active_project"
+        );
+        assert_ne!(p1.id, p2.id);
     }
 }
