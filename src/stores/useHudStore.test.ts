@@ -493,6 +493,40 @@ describe('useHudStore', () => {
     expect(useHudStore.getState().selectedTaskId).toBeNull();
   });
 
+  it('updateContextNote() returns updated project summary on success and null on IPC error', async () => {
+    const original = makeProject({ contextNote: 'Old note' });
+    const updated = makeProject({ contextNote: 'src/main.ts:12 — fixed' });
+
+    useHudStore.setState({
+      settings: makeSettings({ activeProjectId: 'proj-1' }),
+      projects: [original],
+    });
+
+    vi.mocked(ipc.projectUpdateContext).mockResolvedValueOnce(updated);
+
+    const okResult = await useHudStore
+      .getState()
+      .updateContextNote('proj-1', 'src/main.ts:12 — fixed');
+    expect(okResult).toEqual(updated);
+    expect(useHudStore.getState().projects[0]?.contextNote).toBe(
+      'src/main.ts:12 — fixed',
+    );
+    expect(useHudStore.getState().error).toBeNull();
+
+    vi.mocked(ipc.projectUpdateContext).mockRejectedValueOnce(
+      new IpcError({ code: 'DB_ERROR', message: 'Disk full' }),
+    );
+
+    const errResult = await useHudStore
+      .getState()
+      .updateContextNote('proj-1', 'Unsaved note');
+    expect(errResult).toBeNull();
+    expect(useHudStore.getState().error).toEqual({
+      code: 'DB_ERROR',
+      message: 'Disk full',
+    });
+  });
+
   it('refreshFromExternalChange() updates state silently without toggling loading to true', async () => {
     const task = makeTask({ id: 'task-ext', title: 'Synced from Obsidian' });
     const project = makeProject({ openTaskCount: 1, nextAction: task });

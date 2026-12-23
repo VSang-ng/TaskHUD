@@ -162,4 +162,110 @@ describe('ContextNoteInput', () => {
     });
     expect(copyButton).toBeDisabled();
   });
+
+  it('shows Save error when onSave returns null, keeps dirty state, and retries cleanly on blur', async () => {
+    vi.useFakeTimers();
+    const onSave = vi
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ id: 'proj-1', contextNote: 'Retry note' });
+
+    render(
+      <ContextNoteInput
+        projectId="proj-1"
+        value="Initial note"
+        onSave={onSave}
+      />,
+    );
+
+    const textarea = screen.getByRole('textbox', {
+      name: 'Working context note',
+    });
+
+    fireEvent.change(textarea, { target: { value: 'Retry note' } });
+
+    await act(async () => {
+      vi.advanceTimersByTime(HUD_TIMINGS.CONTEXT_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Save error')).toBeInTheDocument();
+    expect(screen.queryByText('Auto-saved')).not.toBeInTheDocument();
+
+    // Blur retries the failed dirty note without requiring a new keystroke
+    await act(async () => {
+      fireEvent.blur(textarea);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenNthCalledWith(2, 'proj-1', 'Retry note');
+    expect(screen.getByText('Auto-saved')).toBeInTheDocument();
+    expect(screen.queryByText('Save error')).not.toBeInTheDocument();
+  });
+
+  it('shows Save error when onSave returns false or rejects, does not advance lastSavedValue, and retries on next edit', async () => {
+    vi.useFakeTimers();
+    const onSave = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('SQLite busy'))
+      .mockResolvedValueOnce({ id: 'proj-1', contextNote: 'Edited again' });
+
+    render(
+      <ContextNoteInput
+        projectId="proj-1"
+        value="Original"
+        onSave={onSave}
+      />,
+    );
+
+    const textarea = screen.getByRole('textbox', {
+      name: 'Working context note',
+    });
+
+    // 1. Return false -> Save error
+    fireEvent.change(textarea, { target: { value: 'First attempt' } });
+    await act(async () => {
+      vi.advanceTimersByTime(HUD_TIMINGS.CONTEXT_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('Save error')).toBeInTheDocument();
+    expect(screen.queryByText('Auto-saved')).not.toBeInTheDocument();
+
+    // Re-entering the same failed text after editing elsewhere still treats it as dirty
+    // because lastSavedValueRef did not advance to 'First attempt'
+    fireEvent.change(textarea, { target: { value: 'Second attempt' } });
+    fireEvent.change(textarea, { target: { value: 'First attempt' } });
+
+    // 2. Rejecting promise -> Save error
+    await act(async () => {
+      vi.advanceTimersByTime(HUD_TIMINGS.CONTEXT_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenNthCalledWith(2, 'proj-1', 'First attempt');
+    expect(screen.getByText('Save error')).toBeInTheDocument();
+    expect(screen.queryByText('Auto-saved')).not.toBeInTheDocument();
+
+    // 3. Subsequent edit retries and succeeds
+    fireEvent.change(textarea, { target: { value: 'Edited again' } });
+    await act(async () => {
+      vi.advanceTimersByTime(HUD_TIMINGS.CONTEXT_DEBOUNCE_MS);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(onSave).toHaveBeenCalledTimes(3);
+    expect(onSave).toHaveBeenNthCalledWith(3, 'proj-1', 'Edited again');
+    expect(screen.getByText('Auto-saved')).toBeInTheDocument();
+  });
 });

@@ -139,7 +139,10 @@ export interface HudStoreState {
     input: ProjectUpdateInput,
   ) => Promise<ProjectSummaryDto | null>;
   deleteProject: (id: string) => Promise<void>;
-  updateContextNote: (id: string, contextNote: string) => Promise<void>;
+  updateContextNote: (
+    id: string,
+    contextNote: string,
+  ) => Promise<ProjectSummaryDto | null>;
 
   createTask: (
     title: string,
@@ -371,8 +374,10 @@ export const useHudStore = create<HudStoreState>((set, get) => ({
         error: null,
         projects: upsertProjectSummary(state.projects, updated),
       }));
+      return updated;
     } catch (err: unknown) {
       set({ error: normalizeIpcError(err) });
+      return null;
     }
   },
 

@@ -6,7 +6,7 @@ export type ContextSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 export interface UseDebouncedContextSaveOptions {
   projectId: string;
   initialValue: string;
-  onSave: (projectId: string, note: string) => Promise<void> | void;
+  onSave: (projectId: string, note: string) => Promise<unknown> | void;
   delayMs?: number;
 }
 
@@ -44,9 +44,11 @@ export function useDebouncedContextSave({
 
   const activeProjectIdRef = useRef<string>(projectId);
   const lastSavedValueRef = useRef<string>(initialValue);
+  const draftValueRef = useRef<string>(initialValue);
   const pendingRef = useRef<PendingSave | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveSeqRef = useRef<number>(0);
+  const lastSavedSeqRef = useRef<number>(0);
 
   const clearScheduledTimer = useCallback(() => {
     if (timerRef.current !== null) {
@@ -62,10 +64,39 @@ export function useDebouncedContextSave({
       setSaveStatus('saving');
     }
 
+    const handleFailure = () => {
+      if (
+        seq === saveSeqRef.current &&
+        targetProjectId === activeProjectIdRef.current
+      ) {
+        if (
+          pendingRef.current === null &&
+          draftValueRef.current === targetValue
+        ) {
+          pendingRef.current = {
+            projectId: targetProjectId,
+            value: targetValue,
+          };
+        }
+        if (isMountedRef.current) {
+          setSaveStatus('error');
+        }
+      }
+    };
+
     Promise.resolve()
       .then(() => onSaveRef.current(targetProjectId, targetValue))
-      .then(() => {
-        if (targetProjectId === activeProjectIdRef.current) {
+      .then((result) => {
+        if (result === null || result === false) {
+          handleFailure();
+          return;
+        }
+
+        if (
+          targetProjectId === activeProjectIdRef.current &&
+          seq >= lastSavedSeqRef.current
+        ) {
+          lastSavedSeqRef.current = seq;
           lastSavedValueRef.current = targetValue;
         }
         if (
@@ -77,13 +108,7 @@ export function useDebouncedContextSave({
         }
       })
       .catch(() => {
-        if (
-          isMountedRef.current &&
-          seq === saveSeqRef.current &&
-          targetProjectId === activeProjectIdRef.current
-        ) {
-          setSaveStatus('error');
-        }
+        handleFailure();
       });
   }, []);
 
@@ -103,7 +128,9 @@ export function useDebouncedContextSave({
     if (activeProjectIdRef.current !== projectId) {
       flush();
       activeProjectIdRef.current = projectId;
+      lastSavedSeqRef.current = 0;
       lastSavedValueRef.current = initialValue;
+      draftValueRef.current = initialValue;
       setValue(initialValue);
       setSaveStatus('idle');
       return;
@@ -111,6 +138,7 @@ export function useDebouncedContextSave({
 
     if (pendingRef.current === null && initialValue !== lastSavedValueRef.current) {
       lastSavedValueRef.current = initialValue;
+      draftValueRef.current = initialValue;
       setValue(initialValue);
       setSaveStatus('idle');
     }
@@ -132,6 +160,7 @@ export function useDebouncedContextSave({
           ? nextValue.slice(0, HUD_LIMITS.CONTEXT_NOTE_MAX)
           : nextValue;
 
+      draftValueRef.current = clamped;
       setValue(clamped);
       clearScheduledTimer();
 
