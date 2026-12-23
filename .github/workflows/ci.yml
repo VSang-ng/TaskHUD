@@ -6,12 +6,13 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -47,23 +48,20 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Lint frontend
+        run: pnpm lint
+
       - name: Type-check frontend
         run: pnpm tsc --noEmit
+
+      - name: Run frontend tests
+        run: pnpm test
 
       - name: Build frontend
         run: pnpm build
 
       - name: Check Rust formatting
-        run: |
-          $dirs = @((Resolve-Path "crates/*/src").Path) + @((Resolve-Path "src-tauri/src").Path)
-          $files = Get-ChildItem -Path $dirs -Recurse -Filter *.rs -File | ForEach-Object { $_.FullName }
-          if (-not $files) {
-            throw "No Rust source files found under crates/*/src/ or src-tauri/src/"
-          }
-          rustfmt --edition 2021 --check $files
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-          }
+        run: cargo fmt --all -- --check
 
       - name: Lint Rust workspace with Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings

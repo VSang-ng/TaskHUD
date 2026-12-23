@@ -7,18 +7,82 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  verify:
+    name: Verify (CI)
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   release-windows:
     name: Build & Release (Windows)
+    needs: verify
     runs-on: windows-latest
+    permissions:
+      contents: write
     defaults:
       run:
         shell: pwsh
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify release version consistency
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          function Get-CargoPackageVersion([string]$Path) {
+            $inPackage = $false
+            foreach ($line in Get-Content -Path $Path) {
+              $trimmed = $line.Trim()
+              if ($trimmed -match '^\[(.+)\]$') {
+                $inPackage = ($Matches[1] -eq 'package')
+                continue
+              }
+              if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+                return $Matches[1]
+              }
+            }
+            throw "Could not find [package] version in $Path"
+          }
+
+          $versions = [ordered]@{}
+          $versions["package.json"] = (Get-Content -Path "package.json" -Raw | ConvertFrom-Json).version
+          $versions["src-tauri/tauri.conf.json"] = (Get-Content -Path "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json).version
+          $versions["src-tauri/Cargo.toml"] = Get-CargoPackageVersion "src-tauri/Cargo.toml"
+
+          $crateTomls = Get-ChildItem -Path "crates/*/Cargo.toml" -File | Sort-Object FullName
+          if (-not $crateTomls) {
+            throw "No crate Cargo.toml files found under crates/*/Cargo.toml"
+          }
+          foreach ($toml in $crateTomls) {
+            $relPath = ((Resolve-Path -Relative $toml.FullName) -replace '^[.\\/]+', '') -replace '\\', '/'
+            $versions[$relPath] = Get-CargoPackageVersion $toml.FullName
+          }
+
+          $expectedVersion = $versions["package.json"]
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $expectedVersion = $env:GITHUB_REF_NAME.Substring(1)
+            Write-Host "Release tag detected ($env:GITHUB_REF_NAME) -> expecting version $expectedVersion"
+          } else {
+            Write-Host "Manual dispatch ($env:GITHUB_REF) -> asserting all manifests match package.json ($expectedVersion)"
+          }
+
+          $mismatches = @()
+          foreach ($entry in $versions.GetEnumerator()) {
+            Write-Host ("  {0,-32} = {1}" -f $entry.Key, $entry.Value)
+            if ($entry.Value -ne $expectedVersion) {
+              $mismatches += "$($entry.Key) has '$($entry.Value)' (expected '$expectedVersion')"
+            }
+          }
+
+          if ($mismatches.Count -gt 0) {
+            throw ("Version mismatch detected:`n - " + ($mismatches -join "`n - "))
+          }
+
+          Write-Host "All manifests match version $expectedVersion."
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -41,12 +105,6 @@ jobs:
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Type-check frontend
-        run: pnpm tsc --noEmit
-
-      - name: Run Rust workspace tests
-        run: cargo test --workspace
 
       - name: Build CLI and MCP release binaries
         run: cargo build --release --bin hud --bin taskhud-mcp
