@@ -15,6 +15,7 @@ const FILE_LINE_REGEX = /[\w./\\-]+\.[a-zA-Z0-9]+:\d+/;
  * Extracts the first `file/path.ext:line` reference if present,
  * otherwise falls back to the trimmed full context note.
  */
+// eslint-disable-next-line react-refresh/only-export-components -- pure helper exported for unit testing
 export function extractContextCopyText(note: string): string {
   const match = note.match(FILE_LINE_REGEX);
   if (match && match[0]) {

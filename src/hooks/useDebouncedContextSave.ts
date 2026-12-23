@@ -38,7 +38,9 @@ export function useDebouncedContextSave({
 
   const isMountedRef = useRef<boolean>(true);
   const onSaveRef = useRef(onSave);
-  onSaveRef.current = onSave;
+  useEffect(() => {
+    onSaveRef.current = onSave;
+  }, [onSave]);
 
   const activeProjectIdRef = useRef<string>(projectId);
   const lastSavedValueRef = useRef<string>(initialValue);
