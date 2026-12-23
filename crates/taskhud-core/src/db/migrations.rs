@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 
-pub const LATEST_VERSION: i32 = 2;
+pub const LATEST_VERSION: i32 = 3;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -54,6 +54,22 @@ CREATE INDEX IF NOT EXISTS idx_projects_status_order
 const SCHEMA_V2_SQL: &str = r#"
 ALTER TABLE tasks
     ADD COLUMN description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 4000);
+"#;
+
+const SCHEMA_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS obsidian_sync_state (
+    vault_dir      TEXT NOT NULL,
+    project_id     TEXT NOT NULL,
+    file_name      TEXT NOT NULL,
+    last_file_hash TEXT NOT NULL,
+    last_db_hash   TEXT NOT NULL,
+    last_task_ids  TEXT NOT NULL DEFAULT '[]',
+    synced_at      INTEGER NOT NULL,
+    PRIMARY KEY (vault_dir, project_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_obsidian_sync_state_vault_file
+    ON obsidian_sync_state(vault_dir, file_name);
 "#;
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> AppResult<bool> {
@@ -116,6 +132,11 @@ pub fn run_migrations(conn: &mut Connection, db_path: Option<&Path>) -> AppResul
             tx.execute_batch(SCHEMA_V2_SQL)?;
         }
         tx.execute_batch("PRAGMA user_version = 2;")?;
+    }
+
+    if tx_ver < 3 {
+        tx.execute_batch(SCHEMA_V3_SQL)?;
+        tx.execute_batch("PRAGMA user_version = 3;")?;
     }
 
     tx.commit()?;
@@ -202,7 +223,26 @@ mod tests {
         let ver: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read user_version");
+        assert_eq!(ver, 3);
         assert_eq!(ver, LATEST_VERSION);
+
+        let sync_table_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'obsidian_sync_state'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check obsidian_sync_state table");
+        assert_eq!(sync_table_exists, 1);
+
+        let sync_index_exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_obsidian_sync_state_vault_file'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check idx_obsidian_sync_state_vault_file index");
+        assert_eq!(sync_index_exists, 1);
 
         run_migrations(&mut conn, None).expect("re-running migrations is a no-op");
         let ver_after: i32 = conn
@@ -409,7 +449,17 @@ mod tests {
             let ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("read user_version after migration");
-            assert_eq!(ver, 2);
+            assert_eq!(ver, 3);
+            assert_eq!(ver, LATEST_VERSION);
+
+            let sync_table_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'obsidian_sync_state'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("check obsidian_sync_state exists after v1 -> v3");
+            assert_eq!(sync_table_exists, 1);
 
             let tasks =
                 crate::db::tasks_repo::list_tasks_for_project(&conn, "p-live").expect("list tasks");
@@ -436,8 +486,124 @@ mod tests {
                 crate::db::tasks_repo::list_tasks_for_project(&conn, "p-live").expect("reload");
             assert_eq!(reloaded[0].description, "Line 1\nLine 2 with details");
 
-            // Re-running migrations at v2 is a safe idempotent no-op.
-            run_migrations(&mut conn, Some(&db_path)).expect("idempotent v2 rerun");
+            // Re-running migrations at latest version is a safe idempotent no-op.
+            run_migrations(&mut conn, Some(&db_path)).expect("idempotent latest rerun");
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn migration_v2_to_v3_creates_backup_preserves_data_and_sync_state_survives_project_delete() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("taskhud_mig_v2_v3_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("taskhud.db");
+
+        {
+            let mut conn = Connection::open(&db_path).expect("open temp v2 db");
+            configure_connection(&conn).expect("configure v2 db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("apply v1 schema");
+            conn.execute_batch(SCHEMA_V2_SQL).expect("apply v2 schema");
+            conn.execute_batch("PRAGMA user_version = 2;")
+                .expect("set user_version = 2");
+
+            let now = 1_700_000_000_000i64;
+            conn.execute(
+                "INSERT INTO projects (id, name, color, status, context_note, sort_order, created_at, updated_at)
+                 VALUES ('p-v2', 'Obsidian Synced', '#38BDF8', 'active', 'vault note', 0, ?1, ?1)",
+                [now],
+            )
+            .expect("insert v2 project");
+            conn.execute(
+                "INSERT INTO tasks (id, project_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
+                 VALUES ('t-v2', 'p-v2', 'Existing v2 task', 'Detailed v2 notes', 0, 1, 100, ?1, ?1, NULL)",
+                [now],
+            )
+            .expect("insert v2 task");
+
+            run_migrations(&mut conn, Some(&db_path)).expect("run v2 -> v3 migration");
+
+            let expected_bak = temp_dir.join("taskhud.db.bak.2");
+            assert!(
+                expected_bak.is_file(),
+                "Automatic backup taskhud.db.bak.2 must exist before v2 -> v3 migration"
+            );
+            let bak_conn = Connection::open(&expected_bak).expect("open v2 backup");
+            let bak_integrity: String = bak_conn
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .expect("backup integrity check");
+            assert_eq!(bak_integrity, "ok");
+            let bak_ver: i32 = bak_conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("read backup user_version");
+            assert_eq!(bak_ver, 2);
+            drop(bak_conn);
+
+            let ver: i32 = conn
+                .query_row("PRAGMA user_version", [], |row| row.get(0))
+                .expect("read migrated user_version");
+            assert_eq!(ver, 3);
+
+            // Existing v2 data + description preserved.
+            let tasks =
+                crate::db::tasks_repo::list_tasks_for_project(&conn, "p-v2").expect("list tasks");
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].title, "Existing v2 task");
+            assert_eq!(tasks[0].description, "Detailed v2 notes");
+
+            // obsidian_sync_state must NOT have a foreign key ON DELETE CASCADE on project_id.
+            let fk_count: i64 = {
+                let mut stmt = conn
+                    .prepare("PRAGMA foreign_key_list(obsidian_sync_state)")
+                    .expect("prepare foreign_key_list");
+                stmt.query_map([], |_row| Ok(()))
+                    .expect("query foreign_key_list")
+                    .count() as i64
+            };
+            assert_eq!(
+                fk_count, 0,
+                "obsidian_sync_state must not declare foreign key constraints"
+            );
+
+            // Insert a sync state row relying on DEFAULT '[]' for last_task_ids.
+            conn.execute(
+                "INSERT INTO obsidian_sync_state (vault_dir, project_id, file_name, last_file_hash, last_db_hash, synced_at)
+                 VALUES (?1, 'p-v2', 'Obsidian Synced.md', 'filehash1', 'dbhash1', ?2)",
+                params!["D:\\Vault", now],
+            )
+            .expect("insert obsidian_sync_state row");
+
+            let default_task_ids: String = conn
+                .query_row(
+                    "SELECT last_task_ids FROM obsidian_sync_state WHERE vault_dir = ?1 AND project_id = 'p-v2'",
+                    params!["D:\\Vault"],
+                    |row| row.get(0),
+                )
+                .expect("read default last_task_ids");
+            assert_eq!(default_task_ids, "[]");
+
+            // Deleting the project must leave obsidian_sync_state row intact so mirror sync can detect deletion.
+            crate::db::projects_repo::delete_project(&mut conn, "p-v2").expect("delete project");
+
+            let surviving_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM obsidian_sync_state WHERE vault_dir = ?1 AND project_id = 'p-v2'",
+                    params!["D:\\Vault"],
+                    |row| row.get(0),
+                )
+                .expect("count surviving sync state rows");
+            assert_eq!(
+                surviving_rows, 1,
+                "obsidian_sync_state row must survive project deletion"
+            );
+
+            // Re-running migrations at v3 is a no-op and does not create .bak.3.
+            run_migrations(&mut conn, Some(&db_path)).expect("idempotent v3 rerun");
+            assert!(
+                !temp_dir.join("taskhud.db.bak.3").exists(),
+                "No unnecessary backup should be created when already at LATEST_VERSION"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
@@ -501,6 +667,7 @@ mod tests {
             let ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("read migrated user_version");
+            assert_eq!(ver, 3);
             assert_eq!(ver, LATEST_VERSION);
 
             let tasks =

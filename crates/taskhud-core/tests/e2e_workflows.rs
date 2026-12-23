@@ -291,11 +291,11 @@ fn real_v1_to_v2_live_migration_e2e_backs_up_preserves_all_data_and_enables_desc
         "Backup file taskhud.db.bak.1 must be non-empty"
     );
 
-    // 4. Verify schema version upgraded to 2.
+    // 4. Verify schema version upgraded to latest.
     let user_version: i32 = conn_v2
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read PRAGMA user_version");
-    assert_eq!(user_version, 2);
+    assert_eq!(user_version, db::migrations::LATEST_VERSION);
 
     // 5. Verify all projects preserved 100% (no duplicate Quickstart seed).
     let projects = projects_repo::list_project_summaries(&conn_v2).expect("list migrated projects");
