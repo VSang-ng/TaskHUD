@@ -8,6 +8,7 @@ use taskhud_core::rusqlite::Connection;
 use taskhud_core::sync;
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MIN_ID_PREFIX_LEN: usize = 4;
 
 struct ParsedArgs<'a> {
     json: bool,
@@ -39,15 +40,26 @@ fn parse_args(args: &[String]) -> ParsedArgs<'_> {
             "--json" => {
                 json = true;
             }
-            "-h" | "--help" => {
+            "-h" | "--help" if positional.is_empty() => {
                 help = true;
             }
-            "-V" | "--version" => {
+            "-V" | "--version" if positional.is_empty() => {
                 version = true;
             }
             _ => {
                 positional.push(arg);
             }
+        }
+    }
+
+    // Also allow `-h`/`--help`/`-V`/`--version` as the sole non-literal argument right after a subcommand
+    // (e.g. `hud add --help`), while never intercepting them mid-sentence or after `--`.
+    let non_literal_len = double_dash_idx.unwrap_or(positional.len());
+    if !help && !version && positional.len() == 2 && non_literal_len == 2 {
+        match positional[1] {
+            "-h" | "--help" => help = true,
+            "-V" | "--version" => version = true,
+            _ => {}
         }
     }
 
@@ -65,10 +77,16 @@ pub fn wants_json(args: &[String]) -> bool {
     parse_args(args).json
 }
 
+fn is_help_command(parsed: &ParsedArgs<'_>) -> bool {
+    parsed.help
+        || (parsed.double_dash_idx != Some(0)
+            && matches!(parsed.positional.first().copied(), Some("help")))
+}
+
 /// Handles `--help`, `-h`, `help`, `--version`, and `-V` without opening the database.
 pub fn try_handle_meta_args(args: &[String]) -> Option<String> {
     let parsed = parse_args(args);
-    if parsed.help || matches!(parsed.positional.first().copied(), Some("help")) {
+    if is_help_command(&parsed) {
         return Some(help_text());
     }
     if parsed.version {
@@ -81,7 +99,7 @@ pub fn try_handle_meta_args(args: &[String]) -> Option<String> {
 pub fn run_with_conn(conn: &mut Connection, args: &[String]) -> Result<String, AppError> {
     let parsed = parse_args(args);
 
-    if parsed.help || matches!(parsed.positional.first().copied(), Some("help")) {
+    if is_help_command(&parsed) {
         return Ok(help_text());
     }
     if parsed.version {
@@ -103,7 +121,7 @@ pub fn run_with_conn(conn: &mut Connection, args: &[String]) -> Result<String, A
         "done" => cmd_done(conn, rest, parsed.json),
         "add" => cmd_add(conn, rest, literal_start, parsed.json),
         "switch" => cmd_switch(conn, rest, parsed.json),
-        "ctx" => cmd_ctx(conn, rest, parsed.json),
+        "ctx" => cmd_ctx(conn, rest, literal_start, parsed.json),
         "list" | "ls" => cmd_list(conn, rest, parsed.json),
         "pin" => cmd_pin(conn, rest, parsed.json),
         "export" => cmd_export(conn, rest, parsed.json),
@@ -124,7 +142,7 @@ fn help_text() -> String {
         "COMMANDS:".to_string(),
         "  next                         Show active project, Next Action, and Context Note (default)"
             .to_string(),
-        "  done [task_id_prefix]        Complete current Next Action or matching open task"
+        "  done [task_id_prefix]        Complete current Next Action or matching open task (min 4-char prefix)"
             .to_string(),
         "  add <title...> [--desc <text>] Add a new open task to the active project (alias: -d)"
             .to_string(),
@@ -132,7 +150,7 @@ fn help_text() -> String {
         "  ctx [note... | --clear]      Show, update, or clear the active project's Context Note"
             .to_string(),
         "  list                         List open tasks in the active project".to_string(),
-        "  pin <task_id_prefix|index>   Pin an open task (by 1-based index or ID prefix) as Next Action"
+        "  pin <task_id_prefix|index>   Pin an open task (by 1-based index or 4+ char ID prefix) as Next Action"
             .to_string(),
         "  export json <file_path>      Export full database snapshot to a JSON file".to_string(),
         "  import json <file_path>      Import a JSON backup snapshot file into the database"
@@ -144,8 +162,16 @@ fn help_text() -> String {
         String::new(),
         "OPTIONS:".to_string(),
         "  --json                       Output structured JSON for scripting".to_string(),
+        "  --                           End flag parsing; treat remaining arguments literally"
+            .to_string(),
         "  -h, --help                   Show this help message".to_string(),
         "  -V, --version                Show CLI version".to_string(),
+        String::new(),
+        "EXIT CODES:".to_string(),
+        "  0                            Success".to_string(),
+        "  2                            Validation or argument error".to_string(),
+        "  3                            Requested project or task not found".to_string(),
+        "  4                            Database, I/O, or unexpected error".to_string(),
     ]
     .join("\n")
 }
@@ -337,6 +363,12 @@ fn resolve_open_task_by_id(
 
     if let Some(exact) = open_tasks.iter().find(|t| t.id.eq_ignore_ascii_case(query)) {
         return Ok((*exact).clone());
+    }
+
+    if query.chars().count() < MIN_ID_PREFIX_LEN {
+        return Err(AppError::ValidationError(format!(
+            "Task ID prefix '{query}' is too short; provide at least {MIN_ID_PREFIX_LEN} characters (or the full task ID)."
+        )));
     }
 
     let prefix_matches: Vec<&TaskDto> = open_tasks
@@ -556,11 +588,12 @@ fn resolve_project_by_query<'a>(
         )));
     }
 
+    let allow_id_prefix = query.chars().count() >= MIN_ID_PREFIX_LEN;
     let fuzzy_matches: Vec<&ProjectSummaryDto> = projects
         .iter()
         .filter(|p| {
             p.name.to_lowercase().contains(&query_lower)
-                || p.id.to_ascii_lowercase().starts_with(&query_lower)
+                || (allow_id_prefix && p.id.to_ascii_lowercase().starts_with(&query_lower))
         })
         .collect();
 
@@ -577,7 +610,12 @@ fn resolve_project_by_query<'a>(
     }
 }
 
-fn cmd_ctx(conn: &mut Connection, rest: &[&str], json_mode: bool) -> Result<String, AppError> {
+fn cmd_ctx(
+    conn: &mut Connection,
+    rest: &[&str],
+    literal_start: usize,
+    json_mode: bool,
+) -> Result<String, AppError> {
     let project = resolve_active_project(conn)?;
 
     if rest.is_empty() {
@@ -590,7 +628,7 @@ fn cmd_ctx(conn: &mut Connection, rest: &[&str], json_mode: bool) -> Result<Stri
         return Ok(project.context_note);
     }
 
-    if rest.first().copied() == Some("--clear") {
+    if literal_start > 0 && rest.first().copied() == Some("--clear") {
         if rest.len() > 1 {
             return Err(AppError::ValidationError(
                 "Unexpected arguments after `--clear`. Usage: hud ctx --clear [--json]".to_string(),
@@ -1308,6 +1346,96 @@ mod tests {
                 matches!(result, Err(AppError::ValidationError(_))),
                 "expected ValidationError for {invalid_args:?}, got {result:?}"
             );
+        }
+    }
+
+    #[test]
+    fn meta_flags_are_not_intercepted_mid_sentence_and_ctx_honors_double_dash() {
+        let mut conn = setup_seeded_db();
+
+        // Mid-sentence `-h` and `-V` in add/ctx must NOT trigger help/version.
+        assert!(try_handle_meta_args(&args(&["add", "Fix", "-h", "flag"])).is_none());
+        let added_json = run_with_conn(&mut conn, &args(&["add", "Fix", "-h", "flag", "--json"]))
+            .expect("add with mid-sentence -h");
+        let added: TaskDto = serde_json::from_str(&added_json).expect("parse added task");
+        assert_eq!(added.title, "Fix -h flag");
+
+        assert!(try_handle_meta_args(&args(&["ctx", "check -V"])).is_none());
+        run_with_conn(&mut conn, &args(&["ctx", "check -V"])).expect("ctx with quoted -V");
+        assert_eq!(
+            run_with_conn(&mut conn, &args(&["ctx"])).expect("read ctx"),
+            "check -V"
+        );
+
+        assert!(try_handle_meta_args(&args(&["ctx", "check", "-V"])).is_none());
+        run_with_conn(&mut conn, &args(&["ctx", "check", "-V"])).expect("ctx with token -V");
+        assert_eq!(
+            run_with_conn(&mut conn, &args(&["ctx"])).expect("read ctx 2"),
+            "check -V"
+        );
+
+        // `--` prevents `-h` from acting as help and prevents `--clear` from clearing ctx.
+        assert!(try_handle_meta_args(&args(&["add", "--", "-h"])).is_none());
+        let literal_h_json =
+            run_with_conn(&mut conn, &args(&["add", "--json", "--", "-h"])).expect("add -- -h");
+        let literal_h: TaskDto = serde_json::from_str(&literal_h_json).expect("parse literal -h");
+        assert_eq!(literal_h.title, "-h");
+
+        run_with_conn(&mut conn, &args(&["ctx", "--", "--clear"])).expect("ctx -- --clear");
+        assert_eq!(
+            run_with_conn(&mut conn, &args(&["ctx"])).expect("read literal --clear"),
+            "--clear"
+        );
+
+        // Sole `-h`/`--help` right after a subcommand still prints help.
+        let sub_help = try_handle_meta_args(&args(&["add", "--help"])).expect("add --help");
+        assert!(sub_help.contains("EXIT CODES:"));
+    }
+
+    #[test]
+    fn min_id_prefix_length_enforced_while_preserving_pin_index_and_short_project_names() {
+        let mut conn = setup_seeded_db();
+        let api_proj =
+            projects_repo::create_project(&mut conn, "API", "#38BDF8").expect("create API project");
+        let first_char_of_api_id: String = api_proj.id.chars().take(1).collect();
+
+        // Short task ID prefix (< 4 chars) must be rejected with ValidationError.
+        assert!(matches!(
+            run_with_conn(&mut conn, &args(&["done", "a"])),
+            Err(AppError::ValidationError(_))
+        ));
+        assert!(matches!(
+            run_with_conn(&mut conn, &args(&["done", "abc"])),
+            Err(AppError::ValidationError(_))
+        ));
+        assert!(matches!(
+            run_with_conn(&mut conn, &args(&["pin", "abc"])),
+            Err(AppError::ValidationError(_))
+        ));
+
+        // 1-based numeric index `hud pin 2` still works.
+        let pinned = run_with_conn(&mut conn, &args(&["pin", "2"])).expect("pin index 2");
+        assert!(pinned.contains("Pinned: [Pinned]"));
+
+        // Short project name match `hud switch api` still works.
+        let switched = run_with_conn(&mut conn, &args(&["switch", "api"])).expect("switch api");
+        assert!(switched.contains("Switched: API"));
+
+        // 4+ char project ID prefix matches cleanly.
+        let id_prefix4: String = api_proj.id.chars().take(4).collect();
+        let switched_by_id =
+            run_with_conn(&mut conn, &args(&["switch", &id_prefix4])).expect("switch 4-char id");
+        assert!(switched_by_id.contains("Switched: API"));
+
+        // A 1-char query that does NOT appear in any project name must NOT match via UUID prefix.
+        if !api_proj
+            .name
+            .to_lowercase()
+            .contains(&first_char_of_api_id.to_lowercase())
+            && !"taskhud quickstart".contains(&first_char_of_api_id.to_lowercase())
+        {
+            let err = run_with_conn(&mut conn, &args(&["switch", &first_char_of_api_id]));
+            assert!(matches!(err, Err(AppError::NotFound(_))));
         }
     }
 }
