@@ -1,0 +1,48 @@
+name: Dependency Audit
+
+on:
+  push:
+    branches: [main]
+    paths: &audit-paths
+      - Cargo.lock
+      - pnpm-lock.yaml
+      - .github/workflows/audit.yml
+  pull_request:
+    branches: [main]
+    paths: *audit-paths
+  # Advisories are published independently of our changes.
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Audit dependencies
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+
+      - name: Audit npm dependencies
+        run: pnpm audit --audit-level moderate
+
+      - name: Install cargo-audit
+        if: ${{ !cancelled() }}
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
+        with:
+          tool: cargo-audit
+
+      - name: Audit Rust dependencies
+        if: ${{ !cancelled() }}
+        run: cargo audit

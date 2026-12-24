@@ -15,7 +15,7 @@ Before proposing a feature or large change, please keep our core guardrails in m
 
 - **OS:** Windows 10/11 (primary target for Win32 frameless, click-through, and focus-preservation APIs)
 - **Rust:** Stable toolchain (`rustup`, `cargo`) + MSVC C++ Build Tools
-- **Node.js & Package Manager:** Node.js 20+ and `pnpm`
+- **Node.js & Package Manager:** Node.js 24 (same as CI) and `pnpm` 11 (pinned via `packageManager` in `package.json`)
 - **WebView2 Runtime:** Pre-installed on Windows 11
 
 ## Getting Started
