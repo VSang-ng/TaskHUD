@@ -1,5 +1,6 @@
 import { Plus, Search } from 'lucide-react';
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { useEscapeLayer } from '../../hooks/useEscapeLayer';
 import { HUD_LIMITS } from '../../lib/constants';
 import type { ProjectSummaryDto } from '../../types/hud';
 
@@ -24,6 +25,7 @@ export function QuickSwitcherModal({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
@@ -39,6 +41,8 @@ export function QuickSwitcherModal({
     });
     return () => cancelAnimationFrame(frameId);
   }, [open]);
+
+  useEscapeLayer(open, () => onClose(true));
 
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeProjectId) ?? null,
@@ -121,6 +125,7 @@ export function QuickSwitcherModal({
     } catch {
       setCaptureError('Failed to add task. Please try again.');
       setIsSubmitting(false);
+      inputRef.current?.focus();
     }
   };
 
@@ -129,10 +134,34 @@ export function QuickSwitcherModal({
     onClose(true);
   };
 
-  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
+  const trapTab = (e: KeyboardEvent<HTMLDivElement>) => {
+    const focusable = dialogRef.current?.querySelectorAll<HTMLElement>(
+      'input, button:not(:disabled)',
+    );
+    const first = focusable?.[0];
+    const last = focusable?.[focusable.length - 1];
+    if (!first || !last) return;
+    const current = document.activeElement;
+    if (e.shiftKey && (current === first || current === dialogRef.current)) {
       e.preventDefault();
-      onClose(true);
+      last.focus();
+    } else if (!e.shiftKey && current === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Tab') {
+      trapTab(e);
+      return;
+    }
+
+    // Let Enter activate a focused button (Esc / Add) instead of selecting a project.
+    if (
+      e.key === 'Enter' &&
+      (e.target as HTMLElement).closest('button:not([role="option"])')
+    ) {
       return;
     }
 
@@ -171,11 +200,14 @@ export function QuickSwitcherModal({
 
   return (
     <div
+      ref={dialogRef}
+      // Focusable so clicks on empty areas keep keyboard focus inside the dialog.
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Quick Switcher and Quick Capture"
       onKeyDown={handleKeyDown}
-      className="hud-shell flex w-full max-w-[400px] flex-col overflow-hidden"
+      className="hud-shell flex w-full max-w-[400px] flex-col overflow-hidden outline-none"
     >
       {/* Search / Quick Capture Bar */}
       <div className="flex items-center gap-2.5 border-b border-[rgba(255,255,255,0.08)] bg-[rgba(255,255,255,0.018)] px-[14px] py-[12px]">
@@ -197,7 +229,7 @@ export function QuickSwitcherModal({
           ref={inputRef}
           type="text"
           value={query}
-          disabled={isSubmitting}
+          readOnly={isSubmitting}
           onChange={(e) => {
             setQuery(e.target.value);
             if (captureError) setCaptureError(null);
@@ -302,6 +334,7 @@ export function QuickSwitcherModal({
                     role="option"
                     aria-selected={isSelected}
                     onMouseEnter={() => setSelectedIndex(idx)}
+                    onFocus={() => setSelectedIndex(idx)}
                     onClick={() => handleSelect(project.id)}
                     className={`flex w-full cursor-pointer items-start justify-between gap-2.5 rounded-[7px] border px-[10px] py-[8.5px] text-left transition-colors ${
                       isSelected

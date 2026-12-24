@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { useEscapeLayer } from '../../hooks/useEscapeLayer';
 import {
   DEFAULT_PROJECT_COLOR,
   HUD_LIMITS,
@@ -128,40 +129,18 @@ export function ProjectStrip({
     }
   }, [creatorOpen]);
 
-  useEffect(() => {
-    if (!managerOpen && !creatorOpen) {
-      return;
+  useEscapeLayer(managerOpen || creatorOpen, () => {
+    if (editingId !== null) {
+      setEditingId(null);
+    } else if (confirmDeleteId !== null) {
+      setConfirmDeleteId(null);
+    } else if (creatorOpen) {
+      setCreatorOpen(false);
+      setCreateError(null);
+    } else {
+      setManagerOpen(false);
     }
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') {
-        return;
-      }
-      if (editingId !== null) {
-        event.stopPropagation();
-        setEditingId(null);
-        return;
-      }
-      if (confirmDeleteId !== null) {
-        event.stopPropagation();
-        setConfirmDeleteId(null);
-        return;
-      }
-      if (creatorOpen) {
-        event.stopPropagation();
-        setCreatorOpen(false);
-        setCreateError(null);
-        return;
-      }
-      if (managerOpen) {
-        event.stopPropagation();
-        setManagerOpen(false);
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [managerOpen, creatorOpen, editingId, confirmDeleteId]);
+  });
 
   const handleToggleManager = () => {
     setManagerOpen((prev) => {

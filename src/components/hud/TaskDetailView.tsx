@@ -18,6 +18,7 @@ import {
   useState,
 } from 'react';
 import { useDebouncedTaskDetailsSave } from '../../hooks/useDebouncedTaskDetailsSave';
+import { useEscapeLayer } from '../../hooks/useEscapeLayer';
 import { HUD_LIMITS, HUD_TIMINGS } from '../../lib/constants';
 import type {
   ProjectSummaryDto,
@@ -210,24 +211,13 @@ export function TaskDetailView({
   }, [flush, onBack]);
 
   // Close detail view on Esc (flushing any pending edits first).
-  useEffect(() => {
-    const handleWindowKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== 'Escape') {
-        return;
-      }
-      e.preventDefault();
-      if (confirmDelete) {
-        setConfirmDelete(false);
-        return;
-      }
-      handleBack();
-    };
-
-    window.addEventListener('keydown', handleWindowKeyDown);
-    return () => {
-      window.removeEventListener('keydown', handleWindowKeyDown);
-    };
-  }, [confirmDelete, handleBack]);
+  useEscapeLayer(true, () => {
+    if (confirmDelete) {
+      setConfirmDelete(false);
+      return;
+    }
+    handleBack();
+  });
 
   const handleTitleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) {

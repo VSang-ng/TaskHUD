@@ -15,6 +15,7 @@ import {
   RotateCcw,
   Upload,
 } from 'lucide-react';
+import { useEscapeLayer } from '../../hooks/useEscapeLayer';
 import { DEFAULT_HOTKEYS } from '../../lib/constants';
 import { normalizeIpcError } from '../../lib/ipc';
 import type {
@@ -352,7 +353,7 @@ export function SettingsPopover({
     }
   }, [open, obsidianSyncStatus?.vaultDir, obsidianVaultDir]);
 
-  // Close on click-outside and Escape (unless currently recording a key combo).
+  // Close on click-outside; capture key combos while recording a hotkey.
   useEffect(() => {
     if (!open) {
       return;
@@ -374,43 +375,38 @@ export function SettingsPopover({
     };
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (recordingField !== null) {
-        event.preventDefault();
-        event.stopPropagation();
+      if (recordingField === null) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
 
-        if (
-          event.key === 'Escape' &&
-          !event.ctrlKey &&
-          !event.altKey &&
-          !event.shiftKey &&
-          !event.metaKey
-        ) {
-          setRecordingField(null);
-          setRecordHint(null);
-          return;
-        }
-
-        const captured = captureHotkeyCombo(event);
-        if (captured.status === 'ignore') {
-          return;
-        }
-        if (captured.status === 'no-modifier') {
-          setRecordHint('Requires at least 1 modifier key (Ctrl, Alt, or Shift).');
-          return;
-        }
-
-        setDraft((prev) => ({ ...prev, [recordingField]: captured.combo }));
+      if (
+        event.key === 'Escape' &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        !event.metaKey
+      ) {
         setRecordingField(null);
         setRecordHint(null);
-        setValidationError(null);
-        setSaveMessage(null);
         return;
       }
 
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        onClose();
+      const captured = captureHotkeyCombo(event);
+      if (captured.status === 'ignore') {
+        return;
       }
+      if (captured.status === 'no-modifier') {
+        setRecordHint('Requires at least 1 modifier key (Ctrl, Alt, or Shift).');
+        return;
+      }
+
+      setDraft((prev) => ({ ...prev, [recordingField]: captured.combo }));
+      setRecordingField(null);
+      setRecordHint(null);
+      setValidationError(null);
+      setSaveMessage(null);
     };
 
     document.addEventListener('mousedown', handleMouseDown);
@@ -420,6 +416,8 @@ export function SettingsPopover({
       window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [open, recordingField, onClose, anchorRef]);
+
+  useEscapeLayer(open, onClose);
 
   if (!open) {
     return null;

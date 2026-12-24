@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { RefObject } from 'react';
+import { useEscapeLayer } from '../../hooks/useEscapeLayer';
 import { HUD_OPACITY } from '../../lib/constants';
 
 export interface OpacityPopoverProps {
@@ -40,20 +41,13 @@ export function OpacityPopover({
       onClose();
     };
 
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        onClose();
-      }
-    };
-
     document.addEventListener('mousedown', handleMouseDown);
-    window.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('mousedown', handleMouseDown);
-      window.removeEventListener('keydown', handleKeyDown);
     };
   }, [open, onClose, anchorRef]);
+
+  useEscapeLayer(open, onClose);
 
   if (!open) {
     return null;
