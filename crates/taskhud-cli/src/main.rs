@@ -1,3 +1,4 @@
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use taskhud_core::error::AppError;
@@ -8,7 +9,11 @@ fn main() -> ExitCode {
     let json_mode = taskhud_cli::wants_json(&args);
 
     if let Some(meta_output) = taskhud_cli::try_handle_meta_args(&args) {
-        println!("{meta_output}");
+        if let Err(err) = write_stdout_line(&meta_output) {
+            let io_err = AppError::DbError(format!("Failed to write output: {err}"));
+            print_error(&io_err, json_mode);
+            return exit_code_for_error(&io_err);
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -23,7 +28,11 @@ fn main() -> ExitCode {
     match taskhud_cli::run_with_conn(&mut conn, &args) {
         Ok(output) => {
             if !output.is_empty() {
-                println!("{output}");
+                if let Err(err) = write_stdout_line(&output) {
+                    let io_err = AppError::DbError(format!("Failed to write output: {err}"));
+                    print_error(&io_err, json_mode);
+                    return exit_code_for_error(&io_err);
+                }
             }
             ExitCode::SUCCESS
         }
@@ -34,20 +43,39 @@ fn main() -> ExitCode {
     }
 }
 
+fn write_stdout_line(text: &str) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    match writeln!(handle, "{text}") {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 fn print_error(err: &AppError, json_mode: bool) {
+    let stderr = io::stderr();
+    let mut handle = stderr.lock();
     if json_mode {
         match serde_json::to_string_pretty(err) {
-            Ok(serialized) => eprintln!("{serialized}"),
-            Err(_) => eprintln!("Error: {err}"),
+            Ok(serialized) => {
+                let _ = writeln!(handle, "{serialized}");
+            }
+            Err(_) => {
+                let _ = writeln!(handle, "Error: {err}");
+            }
         }
     } else {
-        eprintln!("Error: {err}");
+        let _ = writeln!(handle, "Error: {err}");
     }
 }
 
 fn exit_code_for_error(err: &AppError) -> ExitCode {
     match err {
         AppError::ValidationError(_) => ExitCode::from(2),
-        _ => ExitCode::FAILURE,
+        AppError::NotFound(_) => ExitCode::from(3),
+        AppError::DbError(_) | AppError::WindowError(_) | AppError::ShortcutConflict(_) => {
+            ExitCode::from(4)
+        }
     }
 }

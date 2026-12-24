@@ -92,6 +92,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "project_id": {
                         "type": "string",
+                        "minLength": 1,
                         "description": "Optional project ID. Defaults to the currently active TaskHUD project."
                     }
                 },
@@ -100,13 +101,24 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "complete_task".to_string(),
-            description: "Mark a task as completed and return the updated project and newly promoted Next Action. Defaults to the active project's current Next Action if task_id is omitted.".to_string(),
+            description: "Mark a task as completed and return the updated project and newly promoted Next Action. Pass explicit project_id (and/or expected_project_id) when operating across multiple projects to avoid mutating the wrong active project.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "task_id": {
                         "type": "string",
-                        "description": "Optional task ID to mark done. Defaults to the active project's current Next Action."
+                        "minLength": 1,
+                        "description": "Optional task ID to mark done. Defaults to the target project's current Next Action."
+                    },
+                    "project_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional project ID (recommended). Targets that project's Next Action when task_id is omitted, or validates task ownership when task_id is provided."
+                    },
+                    "expected_project_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional safety guard. Rejects the mutation if the resolved target task/project does not match this project ID."
                     }
                 },
                 "additionalProperties": false
@@ -114,25 +126,35 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "add_task".to_string(),
-            description: "Create a new open task in the active project (or a specific project) with an optional description and optionally pin it as the Next Action.".to_string(),
+            description: "Create a new open task in the active project (or a specific project) with an optional description and optionally pin it as the Next Action. Passing explicit project_id is recommended when working across multiple projects.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "title": {
                         "type": "string",
+                        "minLength": 1,
+                        "maxLength": 240,
                         "description": "Task title (1 to 240 characters)."
                     },
                     "description": {
                         "type": "string",
+                        "minLength": 0,
+                        "maxLength": 4000,
                         "description": "Optional task description/notes (up to 4000 characters)."
                     },
                     "project_id": {
                         "type": "string",
-                        "description": "Optional project ID. Defaults to the currently active TaskHUD project."
+                        "minLength": 1,
+                        "description": "Optional project ID (recommended). Defaults to the currently active TaskHUD project."
                     },
                     "pin_as_next": {
                         "type": "boolean",
-                        "description": "When true, pin the newly created task as the project's Next Action."
+                        "description": "When true, atomically pin the newly created task as the project's Next Action."
+                    },
+                    "expected_project_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional safety guard. Rejects the mutation if the resolved target project does not match this project ID."
                     }
                 },
                 "required": ["title"],
@@ -141,21 +163,31 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "update_task".to_string(),
-            description: "Update a task's title and/or detailed description notes (up to 4000 characters).".to_string(),
+            description: "Update a task's title and/or detailed description notes (up to 4000 characters). Pass expected_project_id to guard against cross-project edits.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "task_id": {
                         "type": "string",
+                        "minLength": 1,
                         "description": "ID of the task to update."
                     },
                     "title": {
                         "type": "string",
+                        "minLength": 1,
+                        "maxLength": 240,
                         "description": "Optional new task title (1 to 240 characters)."
                     },
                     "description": {
                         "type": "string",
+                        "minLength": 0,
+                        "maxLength": 4000,
                         "description": "Optional task description/notes (up to 4000 characters; empty string clears)."
+                    },
+                    "expected_project_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional safety guard. Rejects the mutation if the target task does not belong to this project ID."
                     }
                 },
                 "required": ["task_id"],
@@ -164,17 +196,25 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "update_context".to_string(),
-            description: "Update the context note (where you left off, e.g. file:line or blocker summary) for the active project or a specific project.".to_string(),
+            description: "Update the context note (where you left off, e.g. file:line or blocker summary) for the active project or a specific project. Passing explicit project_id is recommended when working across multiple projects.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "context_note": {
                         "type": "string",
+                        "minLength": 0,
+                        "maxLength": 500,
                         "description": "Context note text (up to 500 characters; empty string clears the note)."
                     },
                     "project_id": {
                         "type": "string",
-                        "description": "Optional project ID. Defaults to the currently active TaskHUD project."
+                        "minLength": 1,
+                        "description": "Optional project ID (recommended). Defaults to the currently active TaskHUD project."
+                    },
+                    "expected_project_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional safety guard. Rejects the mutation if the resolved target project does not match this project ID."
                     }
                 },
                 "required": ["context_note"],
@@ -202,6 +242,7 @@ pub fn call_tool(
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListProjectsArgs {
     #[serde(default)]
     status: Option<String>,
@@ -215,6 +256,7 @@ struct ListProjectsOutput {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct GetNextActionArgs {
     #[serde(default)]
     project_id: Option<String>,
@@ -230,9 +272,14 @@ struct GetNextActionOutput {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CompleteTaskArgs {
     #[serde(default)]
     task_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    expected_project_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -242,9 +289,12 @@ struct CompleteTaskOutput {
     previous_was_pinned: bool,
     project: ProjectSummaryDto,
     next_action: Option<TaskDto>,
+    target_project_id: String,
+    project_source: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AddTaskArgs {
     title: String,
     #[serde(default)]
@@ -253,6 +303,8 @@ struct AddTaskArgs {
     project_id: Option<String>,
     #[serde(default)]
     pin_as_next: bool,
+    #[serde(default)]
+    expected_project_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -261,15 +313,20 @@ struct AddTaskOutput {
     task: TaskDto,
     project: ProjectSummaryDto,
     next_action: Option<TaskDto>,
+    target_project_id: String,
+    project_source: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateTaskArgs {
     task_id: String,
     #[serde(default)]
     title: Option<String>,
     #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
+    expected_project_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -277,13 +334,18 @@ struct UpdateTaskArgs {
 struct UpdateTaskOutput {
     task: TaskDto,
     project: ProjectSummaryDto,
+    target_project_id: String,
+    project_source: &'static str,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateContextArgs {
     context_note: String,
     #[serde(default)]
     project_id: Option<String>,
+    #[serde(default)]
+    expected_project_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -291,14 +353,36 @@ struct UpdateContextArgs {
 struct UpdateContextOutput {
     project: ProjectSummaryDto,
     context_note: String,
+    target_project_id: String,
+    project_source: &'static str,
 }
 
-fn resolve_project_id(conn: &Connection, explicit_id: Option<&str>) -> Result<String, String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectSource {
+    Explicit,
+    Active,
+}
+
+impl ProjectSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Active => "active",
+        }
+    }
+}
+
+fn resolve_project_id(
+    conn: &Connection,
+    explicit_id: Option<&str>,
+    allow_first_fallback: bool,
+) -> Result<(String, ProjectSource), String> {
     if let Some(raw) = explicit_id {
         let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+        if trimmed.is_empty() {
+            return Err("Field 'project_id' cannot be empty.".to_string());
         }
+        return Ok((trimmed.to_string(), ProjectSource::Explicit));
     }
 
     let settings = settings_repo::get_all_settings(conn)
@@ -306,8 +390,15 @@ fn resolve_project_id(conn: &Connection, explicit_id: Option<&str>) -> Result<St
 
     if let Some(active_id) = settings.active_project_id {
         if projects_repo::get_project_summary(conn, &active_id).is_ok() {
-            return Ok(active_id);
+            return Ok((active_id, ProjectSource::Active));
         }
+    }
+
+    if !allow_first_fallback {
+        return Err(
+            "No active project is set (or the active project no longer exists). Pass an explicit 'project_id' or select an active project in TaskHUD first."
+                .to_string(),
+        );
     }
 
     let projects = projects_repo::list_project_summaries(conn)
@@ -316,8 +407,26 @@ fn resolve_project_id(conn: &Connection, explicit_id: Option<&str>) -> Result<St
     projects
         .into_iter()
         .next()
-        .map(|project| project.id)
+        .map(|project| (project.id, ProjectSource::Active))
         .ok_or_else(|| "No active project found in TaskHUD. Create a project first.".to_string())
+}
+
+fn verify_expected_project(
+    actual_project_id: &str,
+    expected_project_id: Option<&str>,
+) -> Result<(), String> {
+    if let Some(raw_expected) = expected_project_id {
+        let expected = raw_expected.trim();
+        if expected.is_empty() {
+            return Err("Field 'expected_project_id' cannot be empty.".to_string());
+        }
+        if expected != actual_project_id {
+            return Err(format!(
+                "Project scope mismatch: expected project '{expected}', but target belongs to project '{actual_project_id}'."
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn handle_list_projects(conn: &Connection, arguments: Value) -> ToolCallResult {
@@ -364,8 +473,8 @@ fn handle_get_next_action(conn: &Connection, arguments: Value) -> ToolCallResult
         }
     };
 
-    let project_id = match resolve_project_id(conn, args.project_id.as_deref()) {
-        Ok(id) => id,
+    let (project_id, _) = match resolve_project_id(conn, args.project_id.as_deref(), true) {
+        Ok(resolved) => resolved,
         Err(msg) => return ToolCallResult::error(msg),
     };
 
@@ -399,22 +508,70 @@ fn handle_complete_task(conn: &mut Connection, arguments: Value) -> ToolCallResu
         }
     };
 
-    let target_task_id = match args.task_id.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => raw.to_string(),
-        _ => {
-            let project_id = match resolve_project_id(conn, None) {
-                Ok(id) => id,
+    let explicit_project_id = match args.project_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return ToolCallResult::error("Field 'project_id' cannot be empty.");
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let (target_task_id, target_project_id, project_source) = match args.task_id.as_deref() {
+        Some(raw) => {
+            let task_id = raw.trim();
+            if task_id.is_empty() {
+                return ToolCallResult::error("Field 'task_id' cannot be empty.");
+            }
+            let existing = match tasks_repo::get_task_by_id(conn, task_id) {
+                Ok(Some(task)) => task,
+                Ok(None) => return ToolCallResult::error(format!("Task '{task_id}' not found")),
+                Err(err) => return ToolCallResult::error(err.to_string()),
+            };
+            if let Some(req_project_id) = explicit_project_id {
+                if existing.project_id != req_project_id {
+                    return ToolCallResult::error(format!(
+                        "Task '{task_id}' belongs to project '{}', not requested project '{req_project_id}'.",
+                        existing.project_id
+                    ));
+                }
+            }
+            if let Err(msg) =
+                verify_expected_project(&existing.project_id, args.expected_project_id.as_deref())
+            {
+                return ToolCallResult::error(msg);
+            }
+            (
+                task_id.to_string(),
+                existing.project_id,
+                ProjectSource::Explicit,
+            )
+        }
+        None => {
+            let (project_id, source) = match resolve_project_id(conn, explicit_project_id, false) {
+                Ok(resolved) => resolved,
                 Err(msg) => return ToolCallResult::error(msg),
             };
-            match tasks_repo::get_next_action(conn, &project_id) {
+            if let Err(msg) =
+                verify_expected_project(&project_id, args.expected_project_id.as_deref())
+            {
+                return ToolCallResult::error(msg);
+            }
+            if let Err(err) = projects_repo::get_project_summary(conn, &project_id) {
+                return ToolCallResult::error(err.to_string());
+            }
+            let task_id = match tasks_repo::get_next_action(conn, &project_id) {
                 Ok(Some(task)) => task.id,
                 Ok(None) => {
-                    return ToolCallResult::error(
-                        "Active project has no open Next Action task to complete.",
-                    );
+                    return ToolCallResult::error(format!(
+                        "Project '{project_id}' has no open Next Action task to complete."
+                    ));
                 }
                 Err(err) => return ToolCallResult::error(err.to_string()),
-            }
+            };
+            (task_id, project_id, source)
         }
     };
 
@@ -430,6 +587,8 @@ fn handle_complete_task(conn: &mut Connection, arguments: Value) -> ToolCallResu
         previous_was_pinned: update.previous_was_pinned,
         project: update.project,
         next_action,
+        target_project_id,
+        project_source: project_source.as_str(),
     })
 }
 
@@ -439,31 +598,26 @@ fn handle_add_task(conn: &mut Connection, arguments: Value) -> ToolCallResult {
         Err(err) => return ToolCallResult::error(format!("Invalid arguments for add_task: {err}")),
     };
 
-    let project_id = match resolve_project_id(conn, args.project_id.as_deref()) {
-        Ok(id) => id,
-        Err(msg) => return ToolCallResult::error(msg),
-    };
+    let (project_id, project_source) =
+        match resolve_project_id(conn, args.project_id.as_deref(), false) {
+            Ok(resolved) => resolved,
+            Err(msg) => return ToolCallResult::error(msg),
+        };
 
-    let mut task = match tasks_repo::create_task_with_description(
+    if let Err(msg) = verify_expected_project(&project_id, args.expected_project_id.as_deref()) {
+        return ToolCallResult::error(msg);
+    }
+
+    let task = match tasks_repo::create_task_with_options(
         conn,
         &project_id,
         &args.title,
-        args.description.as_deref().unwrap_or(""),
+        args.description.as_deref(),
+        args.pin_as_next,
     ) {
         Ok(created) => created,
         Err(err) => return ToolCallResult::error(err.to_string()),
     };
-
-    if args.pin_as_next {
-        match tasks_repo::pin_task_as_next(conn, &task.id) {
-            Ok(updated_tasks) => {
-                if let Some(pinned) = updated_tasks.into_iter().find(|t| t.id == task.id) {
-                    task = pinned;
-                }
-            }
-            Err(err) => return ToolCallResult::error(err.to_string()),
-        }
-    }
 
     let project = match projects_repo::get_project_summary(conn, &project_id) {
         Ok(summary) => summary,
@@ -476,6 +630,8 @@ fn handle_add_task(conn: &mut Connection, arguments: Value) -> ToolCallResult {
         task,
         project,
         next_action,
+        target_project_id: project_id,
+        project_source: project_source.as_str(),
     })
 }
 
@@ -497,6 +653,18 @@ fn handle_update_task(conn: &mut Connection, arguments: Value) -> ToolCallResult
         );
     }
 
+    let existing = match tasks_repo::get_task_by_id(conn, task_id) {
+        Ok(Some(task)) => task,
+        Ok(None) => return ToolCallResult::error(format!("Task '{task_id}' not found")),
+        Err(err) => return ToolCallResult::error(err.to_string()),
+    };
+
+    if let Err(msg) =
+        verify_expected_project(&existing.project_id, args.expected_project_id.as_deref())
+    {
+        return ToolCallResult::error(msg);
+    }
+
     let task = match tasks_repo::update_task_details(
         conn,
         task_id,
@@ -512,7 +680,14 @@ fn handle_update_task(conn: &mut Connection, arguments: Value) -> ToolCallResult
         Err(err) => return ToolCallResult::error(err.to_string()),
     };
 
-    ToolCallResult::ok_json(&UpdateTaskOutput { task, project })
+    let target_project_id = task.project_id.clone();
+
+    ToolCallResult::ok_json(&UpdateTaskOutput {
+        task,
+        project,
+        target_project_id,
+        project_source: ProjectSource::Explicit.as_str(),
+    })
 }
 
 fn handle_update_context(conn: &mut Connection, arguments: Value) -> ToolCallResult {
@@ -523,10 +698,15 @@ fn handle_update_context(conn: &mut Connection, arguments: Value) -> ToolCallRes
         }
     };
 
-    let project_id = match resolve_project_id(conn, args.project_id.as_deref()) {
-        Ok(id) => id,
-        Err(msg) => return ToolCallResult::error(msg),
-    };
+    let (project_id, project_source) =
+        match resolve_project_id(conn, args.project_id.as_deref(), false) {
+            Ok(resolved) => resolved,
+            Err(msg) => return ToolCallResult::error(msg),
+        };
+
+    if let Err(msg) = verify_expected_project(&project_id, args.expected_project_id.as_deref()) {
+        return ToolCallResult::error(msg);
+    }
 
     let project = match projects_repo::update_project_context(conn, &project_id, &args.context_note)
     {
@@ -539,5 +719,7 @@ fn handle_update_context(conn: &mut Connection, arguments: Value) -> ToolCallRes
     ToolCallResult::ok_json(&UpdateContextOutput {
         project,
         context_note,
+        target_project_id: project_id,
+        project_source: project_source.as_str(),
     })
 }

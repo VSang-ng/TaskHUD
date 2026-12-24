@@ -297,3 +297,50 @@ fn cli_binary_invalid_commands_and_missing_args_exit_with_code_2() {
         );
     }
 }
+
+#[test]
+fn cli_binary_flag_parsing_double_dash_min_prefix_and_structured_exit_codes_e2e() {
+    let data_dir = TempDirGuard::new("hardening_flags_exit_codes");
+
+    // 1. `hud add Fix -h flag` must create the task rather than printing help.
+    let add_h_out = assert_success_stdout(
+        &run_hud(data_dir.path(), &["add", "Fix", "-h", "flag", "--json"]),
+        "hud add Fix -h flag",
+    );
+    let added: Value = serde_json::from_str(&add_h_out).expect("parse added task json");
+    assert_eq!(added["title"], "Fix -h flag");
+
+    // 2. `hud ctx "check -V"` must update context rather than printing version.
+    assert_success_stdout(
+        &run_hud(data_dir.path(), &["ctx", "check -V"]),
+        "hud ctx check -V",
+    );
+    let ctx_read = assert_success_stdout(&run_hud(data_dir.path(), &["ctx"]), "hud ctx read");
+    assert_eq!(ctx_read.trim(), "check -V");
+
+    // 3. `hud ctx -- --clear` sets literal "--clear" instead of clearing the context note.
+    assert_success_stdout(
+        &run_hud(data_dir.path(), &["ctx", "--", "--clear"]),
+        "hud ctx -- --clear",
+    );
+    let ctx_literal =
+        assert_success_stdout(&run_hud(data_dir.path(), &["ctx"]), "hud ctx read literal");
+    assert_eq!(ctx_literal.trim(), "--clear");
+
+    // 4. `hud done a` (<4-char prefix) returns validation exit code 2 (and structured JSON on --json).
+    let short_prefix_out = run_hud(data_dir.path(), &["done", "a", "--json"]);
+    assert_eq!(short_prefix_out.status.code(), Some(2));
+    let short_err_json: Value = serde_json::from_slice(&short_prefix_out.stderr)
+        .expect("stderr should be structured JSON in --json mode");
+    assert_eq!(short_err_json["code"], "VALIDATION_ERROR");
+
+    // 5. NotFound returns exit code 3 (and structured JSON on --json).
+    let not_found_out = run_hud(data_dir.path(), &["switch", "no-such-project", "--json"]);
+    assert_eq!(not_found_out.status.code(), Some(3));
+    let nf_err_json: Value = serde_json::from_slice(&not_found_out.stderr)
+        .expect("stderr should be structured JSON in --json mode");
+    assert_eq!(nf_err_json["code"], "NOT_FOUND");
+
+    let missing_task_out = run_hud(data_dir.path(), &["done", "deadbeef"]);
+    assert_eq!(missing_task_out.status.code(), Some(3));
+}

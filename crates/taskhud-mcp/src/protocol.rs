@@ -1,6 +1,6 @@
-//! JSON-RPC 2.0 framing and MCP (`2024-11-05`) lifecycle dispatcher.
+//! JSON-RPC 2.0 framing and MCP lifecycle dispatcher (`2024-11-05`, `2025-03-26`, `2025-06-18`).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use taskhud_core::rusqlite::Connection;
 
@@ -8,6 +8,7 @@ use crate::tools::{self, ToolDispatchError};
 
 pub const JSONRPC_VERSION: &str = "2.0";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 pub const SERVER_NAME: &str = "taskhud-mcp";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -17,11 +18,40 @@ pub const ERR_METHOD_NOT_FOUND: i64 = -32601;
 pub const ERR_INVALID_PARAMS: i64 = -32602;
 pub const ERR_INTERNAL_ERROR: i64 = -32603;
 
+fn deserialize_present_id<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+fn is_valid_request_id(id: &Value) -> bool {
+    id.is_string() || id.is_number()
+}
+
+fn negotiate_protocol_version(params: Option<&Value>) -> &'static str {
+    if let Some(requested) = params
+        .and_then(|p| p.get("protocolVersion"))
+        .and_then(Value::as_str)
+    {
+        if let Some(&matched) = SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .find(|&&supported| supported == requested)
+        {
+            return matched;
+        }
+    }
+    MCP_PROTOCOL_VERSION
+}
+
 /// Incoming JSON-RPC 2.0 request or notification.
+///
+/// An omitted `id` deserializes as `None` (notification), whereas an explicit `"id": null`
+/// deserializes as `Some(Value::Null)` so it can be rejected with `-32600`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_id")]
     pub id: Option<Value>,
     pub method: String,
     #[serde(default)]
@@ -116,8 +146,12 @@ pub fn handle_message(line: &str, conn: &mut Connection) -> Option<JsonRpcRespon
 /// Dispatches a parsed JSON-RPC 2.0 request to MCP lifecycle and tool handlers.
 pub fn handle_request(request: JsonRpcRequest, conn: &mut Connection) -> Option<JsonRpcResponse> {
     if request.jsonrpc != JSONRPC_VERSION {
+        let err_id = match request.id {
+            Some(id) if is_valid_request_id(&id) => id,
+            _ => Value::Null,
+        };
         return Some(JsonRpcResponse::error(
-            request.id.unwrap_or(Value::Null),
+            err_id,
             ERR_INVALID_REQUEST,
             format!(
                 "Invalid jsonrpc version '{}'; expected '{JSONRPC_VERSION}'",
@@ -126,28 +160,35 @@ pub fn handle_request(request: JsonRpcRequest, conn: &mut Connection) -> Option<
         ));
     }
 
-    if request.method == "notifications/initialized" || request.method == "notifications/cancelled"
-    {
-        return None;
-    }
-
-    // Per JSON-RPC 2.0, notifications (requests without an `id`) MUST NOT receive a response.
+    // Per JSON-RPC 2.0, notifications (omitted `id`) MUST NOT receive a response.
     let id = request.id?;
 
+    // Reject explicit `id: null` or non-scalar `id` types (e.g. bool/array/object).
+    if !is_valid_request_id(&id) {
+        return Some(JsonRpcResponse::error(
+            Value::Null,
+            ERR_INVALID_REQUEST,
+            "Invalid Request: 'id' must be a string or number",
+        ));
+    }
+
     match request.method.as_str() {
-        "initialize" => Some(JsonRpcResponse::ok(
-            id,
-            json!({
-                "protocolVersion": MCP_PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": {}
-                },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION
-                }
-            }),
-        )),
+        "initialize" => {
+            let negotiated_version = negotiate_protocol_version(request.params.as_ref());
+            Some(JsonRpcResponse::ok(
+                id,
+                json!({
+                    "protocolVersion": negotiated_version,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "version": SERVER_VERSION
+                    }
+                }),
+            ))
+        }
         "ping" => Some(JsonRpcResponse::ok(id, json!({}))),
         "tools/list" => Some(JsonRpcResponse::ok(
             id,
