@@ -6,7 +6,7 @@ import { HUD_LIMITS, HUD_TIMINGS } from '../../lib/constants';
 export interface ContextNoteInputProps {
   projectId: string;
   value: string;
-  onSave: (projectId: string, note: string) => Promise<void> | void;
+  onSave: (projectId: string, note: string) => Promise<unknown> | void;
 }
 
 const FILE_LINE_REGEX = /[\w./\\-]+\.[a-zA-Z0-9]+:\d+/;
