@@ -273,6 +273,7 @@ export function ExpandedCard({
           {onOpenSwitcher ? (
             <button
               type="button"
+              data-switcher-trigger
               onClick={onOpenSwitcher}
               className="inline-flex cursor-pointer items-center gap-1.5 text-[var(--text-muted)] transition-colors hover:text-[var(--text-secondary)]"
             >

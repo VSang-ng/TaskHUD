@@ -172,4 +172,75 @@ describe('QuickSwitcherModal', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledWith(true);
   });
+
+  it('keeps Tab focus inside the dialog in both directions', async () => {
+    const user = userEvent.setup();
+    render(
+      <>
+        <button type="button">Outside</button>
+        <QuickSwitcherModal
+          open={true}
+          projects={SAMPLE_PROJECTS}
+          activeProjectId="proj-active"
+          onSelectProject={vi.fn()}
+          onQuickCapture={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </>,
+    );
+
+    const input = screen.getByRole('textbox');
+    const lastOption = screen.getByRole('option', { name: /Beta Mobile/ });
+    await user.click(input);
+    await user.tab({ shift: true });
+    expect(lastOption).toHaveFocus();
+    await user.tab();
+    expect(input).toHaveFocus();
+  });
+
+  it('activates the focused Esc button on Enter instead of selecting a project', async () => {
+    const user = userEvent.setup();
+    const onSelectProject = vi.fn();
+    const onClose = vi.fn();
+    render(
+      <QuickSwitcherModal
+        open={true}
+        projects={SAMPLE_PROJECTS}
+        activeProjectId="proj-active"
+        onSelectProject={onSelectProject}
+        onQuickCapture={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    await user.click(screen.getByRole('textbox'));
+    await user.tab();
+    await user.keyboard('{Enter}');
+    expect(onSelectProject).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('still handles arrows and Esc after clicking an empty area', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    render(
+      <QuickSwitcherModal
+        open={true}
+        projects={SAMPLE_PROJECTS}
+        activeProjectId="proj-active"
+        onSelectProject={vi.fn()}
+        onQuickCapture={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    await user.click(screen.getByText('Projects (1 Active · 1 Paused)'));
+    await user.keyboard('{ArrowDown}');
+    expect(screen.getByRole('option', { name: /Beta Mobile/ })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    await user.keyboard('{Escape}');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

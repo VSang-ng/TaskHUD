@@ -42,6 +42,7 @@ export function MiniPill({
       >
         <button
           type="button"
+          data-switcher-trigger
           onClick={onOpenSwitcher}
           title={
             project

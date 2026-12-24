@@ -51,6 +51,7 @@ function isTauriRuntime(): boolean {
 
 export default function App() {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const restoreSwitcherTriggerRef = useRef(false);
 
   const initialized = useHudStore((state) => state.initialized);
   const error = useHudStore((state) => state.error);
@@ -387,6 +388,23 @@ export default function App() {
     void quitApp();
   }, [quitApp]);
 
+  const handleOpenSwitcher = useCallback(() => {
+    restoreSwitcherTriggerRef.current = true;
+    openSwitcher();
+  }, [openSwitcher]);
+
+  // The trigger is unmounted while the switcher is open, so refocus its remounted
+  // instance. Skipped for the global hotkey, where focus returns to the previous app.
+  useEffect(() => {
+    if (switcherOpen || !restoreSwitcherTriggerRef.current) {
+      return;
+    }
+    restoreSwitcherTriggerRef.current = false;
+    containerRef.current
+      ?.querySelector<HTMLElement>('[data-switcher-trigger]')
+      ?.focus();
+  }, [switcherOpen]);
+
   const handleCloseSwitcher = useCallback(
     (restoreFocus: boolean) => {
       void closeSwitcher(restoreFocus);
@@ -436,7 +454,7 @@ export default function App() {
           nextAction={nextAction}
           ghostMode={settings.ghostMode}
           hotkeyGhost={settings.hotkeyGhost}
-          onOpenSwitcher={openSwitcher}
+          onOpenSwitcher={handleOpenSwitcher}
           onCompleteNextAction={handleCompleteNextAction}
           onExpand={handleExpand}
           undoToastSlot={undoToastElement}
@@ -483,7 +501,7 @@ export default function App() {
           onDeleteProject={handleDeleteProject}
           onDismissWarning={dismissWarning}
           onClearError={clearError}
-          onOpenSwitcher={openSwitcher}
+          onOpenSwitcher={handleOpenSwitcher}
           undoToastSlot={undoToastElement}
         >
           {activeProject ? (
