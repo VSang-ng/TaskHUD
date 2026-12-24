@@ -219,7 +219,7 @@ Download the latest Windows installer (`TaskHUD_*_x64-setup.exe` or `.msi`) and 
 ### Prerequisites (Windows 10/11)
 
 - **Rust** (stable toolchain via [rustup](https://rustup.rs/)) + **Visual Studio C++ Build Tools** (MSVC)
-- **Node.js 20+** and **[pnpm](https://pnpm.io/)**
+- **Node.js 24** and **[pnpm](https://pnpm.io/)**
 - **Microsoft Edge WebView2 Runtime** (pre-installed on Windows 11)
 
 ### Build Commands
