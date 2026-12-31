@@ -7,6 +7,8 @@
 //! (e.g. `invoke('project_update_context', { id, contextNote })`), which Tauri v2
 //! automatically maps to snake_case command parameters (`id: String, context_note: String`).
 
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
@@ -54,10 +56,10 @@ impl ProjectStatus {
     }
 }
 
-impl TryFrom<&str> for ProjectStatus {
-    type Error = AppError;
+impl FromStr for ProjectStatus {
+    type Err = AppError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "active" => Ok(Self::Active),
             "paused" => Ok(Self::Paused),
@@ -66,6 +68,14 @@ impl TryFrom<&str> for ProjectStatus {
                 "Invalid project status: '{other}'"
             ))),
         }
+    }
+}
+
+impl TryFrom<&str> for ProjectStatus {
+    type Error = AppError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
@@ -85,10 +95,10 @@ impl HudMode {
     }
 }
 
-impl TryFrom<&str> for HudMode {
-    type Error = AppError;
+impl FromStr for HudMode {
+    type Err = AppError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "pill" => Ok(Self::Pill),
             "expanded" => Ok(Self::Expanded),
@@ -96,6 +106,14 @@ impl TryFrom<&str> for HudMode {
                 "Invalid HUD mode: '{other}'"
             ))),
         }
+    }
+}
+
+impl TryFrom<&str> for HudMode {
+    type Error = AppError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
@@ -253,4 +271,72 @@ pub struct ObsidianSyncStatusDto {
     pub vault_dir: Option<String>,
     pub last_synced_at: Option<i64>,
     pub synced_files: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_status_from_str_and_try_from_valid() {
+        let cases = [
+            ("active", ProjectStatus::Active),
+            ("paused", ProjectStatus::Paused),
+            ("done", ProjectStatus::Done),
+        ];
+
+        for (raw, expected) in cases {
+            assert_eq!(raw.parse::<ProjectStatus>().unwrap(), expected);
+            assert_eq!(ProjectStatus::try_from(raw).unwrap(), expected);
+            assert_eq!(
+                expected.as_str().parse::<ProjectStatus>().unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn project_status_from_str_and_try_from_invalid() {
+        for invalid in ["", "ACTIVE", "archived"] {
+            let expected_msg = format!("Invalid project status: '{invalid}'");
+
+            match invalid.parse::<ProjectStatus>() {
+                Err(AppError::ValidationError(msg)) => assert_eq!(msg, expected_msg),
+                other => panic!("expected ValidationError for '{invalid}', got {other:?}"),
+            }
+
+            match ProjectStatus::try_from(invalid) {
+                Err(AppError::ValidationError(msg)) => assert_eq!(msg, expected_msg),
+                other => panic!("expected ValidationError for '{invalid}', got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hud_mode_from_str_and_try_from_valid() {
+        let cases = [("pill", HudMode::Pill), ("expanded", HudMode::Expanded)];
+
+        for (raw, expected) in cases {
+            assert_eq!(raw.parse::<HudMode>().unwrap(), expected);
+            assert_eq!(HudMode::try_from(raw).unwrap(), expected);
+            assert_eq!(expected.as_str().parse::<HudMode>().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn hud_mode_from_str_and_try_from_invalid() {
+        for invalid in ["", "PILL", "minimized"] {
+            let expected_msg = format!("Invalid HUD mode: '{invalid}'");
+
+            match invalid.parse::<HudMode>() {
+                Err(AppError::ValidationError(msg)) => assert_eq!(msg, expected_msg),
+                other => panic!("expected ValidationError for '{invalid}', got {other:?}"),
+            }
+
+            match HudMode::try_from(invalid) {
+                Err(AppError::ValidationError(msg)) => assert_eq!(msg, expected_msg),
+                other => panic!("expected ValidationError for '{invalid}', got {other:?}"),
+            }
+        }
+    }
 }
