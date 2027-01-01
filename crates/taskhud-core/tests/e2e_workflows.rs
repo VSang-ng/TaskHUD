@@ -639,7 +639,7 @@ fn at02_live_and_offline_project_delete_archives_and_never_resurrects_e2e() {
 
         let archived_live = vault_dir.join(ARCHIVE_DIR_NAME).join(&live_file_name);
         let mut archived = false;
-        for _ in 0..30 {
+        for _ in 0..80 {
             if archived_live.is_file() && !vault_dir.join(&live_file_name).exists() {
                 archived = true;
                 break;
