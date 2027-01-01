@@ -3387,7 +3387,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "taskhud"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "log",
  "rusqlite",
@@ -3405,7 +3405,7 @@ dependencies = [
 
 [[package]]
 name = "taskhud-cli"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "serde_json",
  "taskhud-core",
@@ -3413,7 +3413,7 @@ dependencies = [
 
 [[package]]
 name = "taskhud-core"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "notify",
  "rusqlite",
@@ -3425,7 +3425,7 @@ dependencies = [
 
 [[package]]
 name = "taskhud-mcp"
-version = "1.4.1"
+version = "1.5.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -4,6 +4,41 @@ All notable changes to **TaskHUD** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2027-01-01
+
+Reliability, multi-DPI Windows shell, frontend state safety, MCP/CLI hardening, and supply-chain security release.
+
+### Fixed
+
+- **App Shell & Windows Reliability:**
+  - Switched window position persistence to mixed-DPI physical coordinates (`Position::Physical`), clamped placement to `Monitor::work_area()` (removing the hardcoded `48px` taskbar margin), and filtered `Shell_TrayWnd` taskbar classes from foreground focus capture/restoration.
+  - Moved heavy sync commands onto `spawn_blocking`, decoupled `Arc<ObsidianMirror>` lifecycle from state locks, and added an atomic cached `hud_mode` so UI thread callbacks never block.
+  - Made global hotkey rebinding transactional with rollback on conflict so failed bindings leave both OS registrations and database settings unchanged.
+  - Added `tauri-plugin-log` file logging, a Win32 `MessageBoxW` fatal error dialog with crash-log fallback, `visible: false` anti-flash startup, and a flush-before-quit handshake (`hud://flush-before-quit` with a `1500ms` watchdog).
+- **Frontend Reliability & UX:**
+  - Added context-note save error reporting with inline retry instead of silently dropping failed writes.
+  - Hardened Zustand store concurrency with `mutationEpoch`, `inFlightMutations`, `activeProjectSeq`, scoped `reorderSeq` rollback, toggle sequence guards, `UndoToast` `expiresAt` key, and `useWindowHeightSync` reset handling.
+  - Added `flushRegistry` to await pending and in-flight debounced saves before quitting TaskHUD.
+  - Added Quick Switcher focus trapping and unified `Esc` handling via `useEscapeLayer`.
+- **MCP Server, CLI & Core Hardening:**
+  - Added atomic `create_task_with_options` and idempotent `toggle_task_done` in `taskhud-core`, plus `FromStr` alongside `TryFrom<&str>` on `ProjectStatus` and `HudMode` for Rust `1.101.0` Clippy compatibility.
+  - Hardened `taskhud-mcp` with `#[serde(deny_unknown_fields)]`, 1 MiB capped byte framing (`-32700`), `protocolVersion` negotiation (`2024-11-05` / `2025-03-26` / `2025-06-18`), explicit `id: null` vs notification handling, explicit `project_id` on `complete_task`, `expected_project_id` write guards, and `targetProjectId` / `projectSource` response echoes.
+  - Hardened `hud` CLI with `BrokenPipe` safety, subcommand-aware `--` / `-h` / `-V` parsing, minimum 4-character UUID prefix matching, and structured exit codes (`0` / `2` / `3` / `4`).
+
+### Security
+
+- **Desktop Surface Hardening:**
+  - Trimmed WebView2 capabilities to `core:default` + `allow-start-dragging` and tightened the Content Security Policy.
+- **Supply-Chain & CI Security:**
+  - Added Dependabot configuration and a dedicated `Dependency Audit` workflow (`pnpm audit` + `cargo audit`), SHA-pinned all GitHub Actions, and pinned `packageManager` (`pnpm@11.23.0`).
+  - Applied security and maintenance dependency updates including `rusqlite 0.41` (bundled SQLite `RUSTSEC-2026-0459`), `zbus 5.19.2` (`RUSTSEC-2026-0724`), `minimatch 11.0.31`, `@isaacs/nonrecursive-glob-match 1.1.14`, `windows-sys 0.101.0`, and `thiserror 2.0.27`.
+
+### Changed
+
+- **Verification & CI Stability:**
+  - Expanded automated test coverage to **59 frontend Vitest tests** (7 test files) and **123 Rust workspace tests** (`src-tauri`: 29, `taskhud-core`: 59 unit + 6 E2E, `taskhud-cli`: 13 unit + 4 E2E, `taskhud-mcp`: 9 unit + 3 E2E) — **182 total tests**.
+  - Increased the live Obsidian archive E2E poll timeout (`3s` → `8s` max) to eliminate intermittent timing flakes on slower Windows CI runners.
+
 ## [1.4.1] - 2026-12-23
 
 Data safety, sync reliability, and CI/release hardening patch release.
