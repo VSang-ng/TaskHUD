@@ -1244,6 +1244,12 @@ impl ObsidianMirror {
         let last_hashes = Arc::new(Mutex::new(HashMap::new()));
         let last_synced_at = Arc::new(Mutex::new(None));
 
+        // Capture `PRAGMA data_version` before `initial_reconcile` and before spawning the
+        // worker thread so any external WAL commit arriving during or immediately after
+        // `start()` is guaranteed to differ from `initial_data_version` (SQLite does not
+        // increment `data_version` for writes performed on `conn` itself).
+        let initial_data_version = db::get_data_version(&conn).unwrap_or(0);
+
         // Initial 3-way reconciliation pass before watching for live deltas.
         {
             let _sync_guard = sync_lock
@@ -1299,18 +1305,21 @@ impl ObsidianMirror {
         let thread_synced_at = Arc::clone(&last_synced_at);
         let thread_vault = vault_dir.clone();
 
+        let loop_ctx = MirrorLoopContext {
+            conn,
+            vault_dir: thread_vault,
+            rx,
+            stop_flag: thread_stop,
+            sync_lock: thread_sync_lock,
+            last_hashes: thread_hashes,
+            last_synced_at: thread_synced_at,
+            initial_data_version,
+        };
+
         let worker_thread = thread::Builder::new()
             .name("taskhud-obsidian-mirror".to_string())
             .spawn(move || {
-                run_mirror_loop(
-                    conn,
-                    thread_vault,
-                    rx,
-                    thread_stop,
-                    thread_sync_lock,
-                    thread_hashes,
-                    thread_synced_at,
-                );
+                run_mirror_loop(loop_ctx);
             })
             .map_err(|e| {
                 AppError::DbError(format!(
@@ -1418,19 +1427,33 @@ fn initial_reconcile(
     Ok(())
 }
 
-fn run_mirror_loop(
-    mut conn: Connection,
+struct MirrorLoopContext {
+    conn: Connection,
     vault_dir: PathBuf,
     rx: mpsc::Receiver<PathBuf>,
     stop_flag: Arc<AtomicBool>,
     sync_lock: Arc<Mutex<()>>,
     last_hashes: Arc<Mutex<HashMap<PathBuf, u64>>>,
     last_synced_at: Arc<Mutex<Option<i64>>>,
-) {
+    initial_data_version: i64,
+}
+
+fn run_mirror_loop(ctx: MirrorLoopContext) {
+    let MirrorLoopContext {
+        mut conn,
+        vault_dir,
+        rx,
+        stop_flag,
+        sync_lock,
+        last_hashes,
+        last_synced_at,
+        initial_data_version,
+    } = ctx;
+
     let debounce = Duration::from_millis(DEFAULT_DEBOUNCE_MS);
     let db_check_interval = Duration::from_millis(DB_CHECK_INTERVAL_MS);
     let mut pending_files: HashMap<PathBuf, Instant> = HashMap::new();
-    let mut last_data_version = db::get_data_version(&conn).unwrap_or(0);
+    let mut last_data_version = initial_data_version;
     let mut last_db_check = Instant::now();
 
     while !stop_flag.load(Ordering::SeqCst) {
@@ -2112,5 +2135,84 @@ mod tests {
             .expect("skip non-utf8 in single-file sync"));
 
         let _ = fs::remove_dir_all(&temp_vault);
+    }
+
+    #[test]
+    fn mirror_detects_external_write_immediately_after_start_without_race() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "taskhud_mirror_start_race_{}",
+            uuid::Uuid::new_v4()
+        ));
+
+        for iter in 0..6 {
+            let iter_dir = temp_root.join(format!("iter_{iter}"));
+            let data_dir = iter_dir.join("data");
+            let vault_dir = iter_dir.join("vault");
+            let db_path = data_dir.join(db::DB_FILENAME);
+
+            let mut external_conn = db::init_database(&data_dir).expect("init wal db");
+            let proj = projects_repo::create_project(
+                &mut external_conn,
+                &format!("Race Project {iter}"),
+                "#10B981",
+            )
+            .expect("create project");
+            tasks_repo::create_task(&mut external_conn, &proj.id, "Initial task")
+                .expect("create initial task");
+
+            let file_name = project_filename(&proj.name, &proj.id);
+            let active_file = vault_dir.join(&file_name);
+            let archived_file = vault_dir.join(ARCHIVE_DIR_NAME).join(&file_name);
+
+            let mirror =
+                ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("start mirror");
+            assert!(active_file.is_file(), "iter {iter}: initial export missing");
+
+            // Zero sleep between `ObsidianMirror::start` and external WAL commit:
+            // alternate between `delete_project` (archive) and `create_task` (vault update)
+            // to cover both live reconciliation paths under the tight startup race window.
+            if iter % 2 == 0 {
+                projects_repo::delete_project(&mut external_conn, &proj.id)
+                    .expect("external delete_project");
+
+                let mut archived = false;
+                for _ in 0..40 {
+                    if archived_file.is_file() && !active_file.exists() {
+                        archived = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                assert!(
+                    archived,
+                    "iter {iter}: live mirror missed immediate post-start delete_project"
+                );
+            } else {
+                let marker = format!("Immediate post-start task {iter}");
+                tasks_repo::create_task(&mut external_conn, &proj.id, &marker)
+                    .expect("external create_task");
+
+                let mut synced = false;
+                for _ in 0..40 {
+                    if let Ok(content) = fs::read_to_string(&active_file) {
+                        if content.contains(&marker) {
+                            synced = true;
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                assert!(
+                    synced,
+                    "iter {iter}: live mirror missed immediate post-start create_task"
+                );
+            }
+
+            mirror.stop();
+            drop(mirror);
+            drop(external_conn);
+        }
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }
