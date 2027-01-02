@@ -368,7 +368,10 @@ pub fn init_window_from_settings(app: &AppHandle, settings: &HudSettingsDto) -> 
 
     let expanded_height = app
         .try_state::<AppState>()
-        .map(|state| clamp_expanded_height(state.get_last_expanded_height()))
+        .map(|state| {
+            state.set_hud_mode_cache(settings.hud_mode);
+            clamp_expanded_height(state.get_last_expanded_height())
+        })
         .unwrap_or(HUD_EXPANDED_DEFAULT_HEIGHT);
 
     let target_height = match settings.hud_mode {
@@ -452,6 +455,18 @@ pub fn set_mode(app: &AppHandle, mode: HudMode, expanded_height: f64) -> AppResu
     Ok(mode)
 }
 
+/// Pure hot-path helper for `resize_expanded` that reads the cached `HudMode` from `AppState`
+/// (avoiding any SQLite query during resize bursts) and updates `last_expanded_height` only when
+/// the HUD is in `HudMode::Expanded`.
+pub(crate) fn compute_clamped_resize_height(state: &AppState, height: f64) -> f64 {
+    let mode = state.get_hud_mode_cache();
+    let clamped = clamp_height_for_mode(mode, height);
+    if mode == HudMode::Expanded {
+        state.set_last_expanded_height(clamped);
+    }
+    clamped
+}
+
 /// Adjusts the HUD height while locking logical width strictly to `400px`:
 /// - In `HudMode::Pill`: clamps to `46..=580` (for Pill + UndoToast / QuickSwitcher) without
 ///   overwriting `state.last_expanded_height`.
@@ -460,12 +475,7 @@ pub fn resize_expanded(app: &AppHandle, height: f64) -> AppResult<()> {
     let window = get_hud_window(app)?;
 
     let clamped_height = if let Some(state) = app.try_state::<AppState>() {
-        let mode = state.get_hud_mode_cache();
-        let clamped = clamp_height_for_mode(mode, height);
-        if mode == HudMode::Expanded {
-            state.set_last_expanded_height(clamped);
-        }
-        clamped
+        compute_clamped_resize_height(&state, height)
     } else {
         clamp_expanded_height(height)
     };
@@ -522,7 +532,10 @@ impl SwitcherWindowOps for TauriSwitcherWindowOps<'_> {
         {
             let own_hwnd = win32::window_hwnd_isize(self.window).unwrap_or(0);
             let fg_hwnd = win32::foreground_hwnd_isize();
-            if fg_hwnd != 0 && fg_hwnd != own_hwnd && !win32::is_ignored_focus_target(fg_hwnd) {
+            let class_name = (fg_hwnd != 0 && fg_hwnd != own_hwnd)
+                .then(|| win32::window_class_name(fg_hwnd))
+                .flatten();
+            if should_capture_foreground_hwnd(fg_hwnd, own_hwnd, class_name.as_deref()) {
                 return Some(fg_hwnd);
             }
         }
@@ -939,11 +952,25 @@ pub fn attach_window_events(app: &AppHandle) -> AppResult<()> {
     Ok(())
 }
 
-/// Returns `true` for Windows Taskbar classes that must never be captured as the previous
-/// foreground target to restore focus to after closing Quick Switcher.
+/// Returns `true` for Windows Taskbar / tray overflow classes that must never be captured as the
+/// previous foreground target to restore focus to after closing Quick Switcher.
 pub(crate) fn is_taskbar_window_class(class_name: &str) -> bool {
     class_name.eq_ignore_ascii_case("Shell_TrayWnd")
         || class_name.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+        || class_name.eq_ignore_ascii_case("NotifyIconOverflowWindow")
+}
+
+/// Returns `true` when `fg_hwnd` represents a valid non-self, non-taskbar foreground window
+/// eligible to be saved as `prev_hwnd` before focusing Quick Switcher.
+pub(crate) fn should_capture_foreground_hwnd(
+    fg_hwnd: isize,
+    own_hwnd: isize,
+    class_name: Option<&str>,
+) -> bool {
+    if fg_hwnd == 0 || fg_hwnd == own_hwnd {
+        return false;
+    }
+    !class_name.is_some_and(is_taskbar_window_class)
 }
 
 fn show_window_no_activate(window: &WebviewWindow) -> AppResult<()> {
@@ -969,7 +996,6 @@ mod win32 {
         SW_SHOWNOACTIVATE,
     };
 
-    use super::is_taskbar_window_class;
     use crate::error::{AppError, AppResult, TauriResultExt};
 
     pub fn window_hwnd_isize(window: &WebviewWindow) -> AppResult<isize> {
@@ -1000,20 +1026,19 @@ mod win32 {
         fg as isize
     }
 
-    pub fn is_ignored_focus_target(raw_isize: isize) -> bool {
+    pub fn window_class_name(raw_isize: isize) -> Option<String> {
         if raw_isize == 0 {
-            return true;
+            return None;
         }
         let hwnd: HWND = raw_isize as *mut c_void;
-        let mut buf = [0u16; 128];
+        let mut buf = [0u16; 256];
         // SAFETY: `buf` is a valid writable UTF-16 buffer of length `buf.len()`; `GetClassNameW`
         // returns the number of code units written (excluding the null terminator), or 0 on error.
         let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
         if len <= 0 {
-            return false;
+            return None;
         }
-        let class_name = String::from_utf16_lossy(&buf[..len as usize]);
-        is_taskbar_window_class(&class_name)
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
     }
 
     pub fn restore_foreground_hwnd(raw_isize: isize) {
@@ -1432,8 +1457,71 @@ mod tests {
         assert!(is_taskbar_window_class("Shell_TrayWnd"));
         assert!(is_taskbar_window_class("shell_traywnd"));
         assert!(is_taskbar_window_class("Shell_SecondaryTrayWnd"));
+        assert!(is_taskbar_window_class("NotifyIconOverflowWindow"));
         assert!(!is_taskbar_window_class("Chrome_WidgetWin_1"));
         assert!(!is_taskbar_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+
+        // Full HWND + class-name capture decision helper.
+        assert!(!should_capture_foreground_hwnd(
+            0,
+            0x100,
+            Some("Chrome_WidgetWin_1")
+        ));
+        assert!(!should_capture_foreground_hwnd(
+            0x100,
+            0x100,
+            Some("Chrome_WidgetWin_1")
+        ));
+        assert!(!should_capture_foreground_hwnd(
+            0x200,
+            0x100,
+            Some("Shell_TrayWnd")
+        ));
+        assert!(!should_capture_foreground_hwnd(
+            0x200,
+            0x100,
+            Some("Shell_SecondaryTrayWnd")
+        ));
+        assert!(!should_capture_foreground_hwnd(
+            0x200,
+            0x100,
+            Some("NotifyIconOverflowWindow")
+        ));
+        assert!(should_capture_foreground_hwnd(
+            0x200,
+            0x100,
+            Some("Chrome_WidgetWin_1")
+        ));
+        assert!(should_capture_foreground_hwnd(0x200, 0x100, None));
+    }
+
+    #[test]
+    fn compute_clamped_resize_height_uses_cached_hud_mode_without_querying_db() {
+        let state = new_test_state();
+        state.set_last_expanded_height(460.0);
+        // Drop `app_settings` to prove the resize hot path never touches SQLite.
+        state
+            .with_db(|conn| {
+                conn.execute_batch("DROP TABLE app_settings")?;
+                Ok(())
+            })
+            .expect("drop app_settings");
+
+        // In Pill mode, allows Pill + UndoToast/Switcher heights without clobbering last_expanded_height.
+        state.set_hud_mode_cache(HudMode::Pill);
+        assert_eq!(compute_clamped_resize_height(&state, 92.0), 92.0);
+        assert_eq!(state.get_last_expanded_height(), 460.0);
+
+        // In Expanded mode, enforces [260, 580] floor and updates last_expanded_height.
+        state.set_hud_mode_cache(HudMode::Expanded);
+        assert_eq!(
+            compute_clamped_resize_height(&state, 92.0),
+            HUD_EXPANDED_MIN_HEIGHT
+        );
+        assert_eq!(state.get_last_expanded_height(), HUD_EXPANDED_MIN_HEIGHT);
+
+        assert_eq!(compute_clamped_resize_height(&state, 410.0), 410.0);
+        assert_eq!(state.get_last_expanded_height(), 410.0);
     }
 
     struct MockSwitcherWindowOps<'a> {

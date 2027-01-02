@@ -45,6 +45,7 @@ pub fn build_bootstrap_data(
 pub fn hud_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<HudBootstrapDto> {
     let warnings = state.get_warnings();
     let mut dto = state.with_db(|conn| build_bootstrap_data(conn, warnings))?;
+    state.set_hud_mode_cache(dto.settings.hud_mode);
     dto.settings.ghost_mode = state.is_ghost_mode();
     dto.settings.autostart_enabled = app.autolaunch().is_enabled().unwrap_or(false);
     Ok(dto)

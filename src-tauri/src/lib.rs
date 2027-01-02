@@ -321,4 +321,49 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn tauri_conf_enforces_hidden_startup_hardened_csp_and_windows_bundle_targets() {
+        let conf: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("parse tauri.conf.json");
+
+        let hud_window = conf["app"]["windows"]
+            .as_array()
+            .expect("windows array")
+            .iter()
+            .find(|w| w["label"] == "hud")
+            .expect("hud window config");
+        assert_eq!(
+            hud_window["visible"],
+            serde_json::Value::Bool(false),
+            "HUD window must start hidden until safe physical position/size restoration completes"
+        );
+
+        let csp = conf["app"]["security"]["csp"]
+            .as_str()
+            .expect("security.csp string");
+        for required in [
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self' 'unsafe-inline'",
+            "connect-src 'self' ipc: http://ipc.localhost",
+            "object-src 'none'",
+            "base-uri 'none'",
+            "form-action 'none'",
+            "frame-src 'none'",
+        ] {
+            assert!(
+                csp.contains(required),
+                "Expected hardened CSP to contain `{required}`, got: {csp}"
+            );
+        }
+
+        let targets: Vec<&str> = conf["bundle"]["targets"]
+            .as_array()
+            .expect("bundle.targets array")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(targets, vec!["nsis", "msi"]);
+    }
 }

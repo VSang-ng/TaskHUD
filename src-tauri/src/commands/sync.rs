@@ -156,34 +156,16 @@ pub async fn sync_set_obsidian_vault(
     Ok(status)
 }
 
+/// Triggers an immediate 3-way Obsidian Vault synchronization pass off the UI thread.
+///
+/// Intentionally omits an explicit `EVENT_DATA_CHANGED` broadcast: `ObsidianMirror::sync_now`
+/// commits through its own SQLite connection, so any disk-to-DB change increments
+/// `PRAGMA data_version` and is already broadcast once by `db_watcher` without duplicating
+/// frontend reloads on no-op or DB -> Vault export passes.
 #[tauri::command]
-pub async fn sync_trigger_now(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> AppResult<ObsidianSyncStatusDto> {
+pub async fn sync_trigger_now(state: State<'_, AppState>) -> AppResult<ObsidianSyncStatusDto> {
     let handles = state.sync_handles();
-    let (status, db_changed) = run_blocking(move || {
-        let version_before = handles
-            .with_db(|conn| taskhud_core::db::get_data_version(conn))
-            .ok();
-        let status = handles.trigger_obsidian_sync_now()?;
-        let version_after = handles
-            .with_db(|conn| taskhud_core::db::get_data_version(conn))
-            .ok();
-        let db_changed = match (version_before, version_after) {
-            (Some(before), Some(after)) => before != after,
-            _ => true,
-        };
-        Ok((status, db_changed))
-    })
-    .await?;
-
-    // Only emit `hud://data-changed` when 3-way reconcile actually imported disk edits into SQLite;
-    // pure DB -> Vault exports leave `PRAGMA data_version` unchanged and need no redundant reload.
-    if db_changed {
-        let _ = app.emit(EVENT_DATA_CHANGED, ());
-    }
-    Ok(status)
+    run_blocking(move || handles.trigger_obsidian_sync_now()).await
 }
 
 #[cfg(test)]
