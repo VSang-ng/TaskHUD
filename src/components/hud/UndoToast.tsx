@@ -81,6 +81,14 @@ export function UndoToast({ toast, onUndo, onDismiss }: UndoToastProps) {
     return null;
   }
 
+  const isParentAutoComplete = Boolean(toast.autoCompletedParentId);
+  const labelText = isParentAutoComplete
+    ? `Auto-completed: ${toast.autoCompletedParentTitle || toast.title}`
+    : `Completed: ${toast.title}`;
+  const tooltipText = isParentAutoComplete
+    ? `Completed last subtask "${toast.title}" and auto-completed "${toast.autoCompletedParentTitle || toast.title}"`
+    : toast.title;
+
   return (
     <div
       role="status"
@@ -94,8 +102,8 @@ export function UndoToast({ toast, onUndo, onDismiss }: UndoToastProps) {
             strokeWidth={2.5}
             aria-hidden="true"
           />
-          <span className="truncate" title={toast.title}>
-            Completed: {toast.title}
+          <span className="truncate" title={tooltipText}>
+            {labelText}
           </span>
         </span>
 

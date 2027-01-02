@@ -3,6 +3,7 @@ import { DEFAULT_HOTKEYS, HUD_OPACITY, HUD_TIMINGS } from '../lib/constants';
 import { flushAllPendingSavesWithTimeout } from '../lib/flushRegistry';
 import { ipc, normalizeIpcError } from '../lib/ipc';
 import type {
+  ActivityLogDto,
   AppErrorDto,
   HotkeysDto,
   HudMode,
@@ -11,6 +12,7 @@ import type {
   ProjectSummaryDto,
   ProjectUpdateInput,
   SettingsUpdateHotkeysInput,
+  SubtaskInput,
   SyncReportDto,
   TaskDto,
   TaskUpdateDetailsInput,
@@ -43,6 +45,7 @@ let alwaysOnTopSeq = 0;
 let showInTaskbarSeq = 0;
 let ghostModeSeq = 0;
 let autostartSeq = 0;
+let activityLoadSeq = 0;
 
 let mutationEpoch = 0;
 let inFlightMutations = 0;
@@ -71,8 +74,12 @@ export function applyHudAlpha(opacity: number): void {
   document.documentElement.style.setProperty('--hud-alpha', clamped.toFixed(2));
 }
 
+export function isRootTask(task: TaskDto): boolean {
+  return !task.parentTaskId;
+}
+
 export function computeNextAction(tasks: readonly TaskDto[]): TaskDto | null {
-  const openTasks = tasks.filter((task) => !task.isDone);
+  const openTasks = tasks.filter((task) => !task.isDone && isRootTask(task));
   if (openTasks.length === 0) {
     return null;
   }
@@ -138,6 +145,10 @@ export interface HudStoreState {
   switcherOpen: boolean;
   opacityOpen: boolean;
   settingsOpen: boolean;
+  activityOpen: boolean;
+  activityLogs: ActivityLogDto[];
+  activityLoading: boolean;
+  activityLoadedProjectId: string | null;
   obsidianSyncStatus: ObsidianSyncStatusDto | null;
 
   bootstrap: () => Promise<void>;
@@ -155,6 +166,10 @@ export interface HudStoreState {
     id: string,
     contextNote: string,
   ) => Promise<ProjectSummaryDto | null>;
+  setProjectWorkspacePath: (
+    id: string,
+    workspacePath: string | null,
+  ) => Promise<ProjectSummaryDto | null>;
 
   createTask: (
     title: string,
@@ -162,6 +177,15 @@ export interface HudStoreState {
     description?: string,
     options?: { pinAsNext?: boolean },
   ) => Promise<TaskDto | null>;
+  createSubtask: (
+    parentTaskId: string,
+    title: string,
+    description?: string,
+  ) => Promise<TaskDto | null>;
+  breakDownTask: (
+    parentTaskId: string,
+    subtasks: SubtaskInput[],
+  ) => Promise<TaskDto[] | null>;
   updateTaskTitle: (id: string, title: string) => Promise<TaskDto | null>;
   updateTaskDetails: (input: TaskUpdateDetailsInput) => Promise<TaskDto | null>;
   openTaskDetail: (taskId: string) => void;
@@ -172,6 +196,22 @@ export interface HudStoreState {
   pinTaskAsNext: (id: string) => Promise<void>;
   deleteTask: (id: string) => Promise<void>;
   reorderTasks: (orderedIds: string[]) => Promise<void>;
+
+  setActivityOpen: (open: boolean) => void;
+  toggleActivityOpen: () => void;
+  loadActivityLogs: (
+    projectId?: string,
+    options?: { limit?: number; eventType?: string },
+  ) => Promise<ActivityLogDto[] | null>;
+  logActivity: (
+    summary: string,
+    options?: {
+      projectId?: string;
+      eventType?: string;
+      source?: string;
+      taskId?: string;
+    },
+  ) => Promise<ActivityLogDto | null>;
 
   setOpacity: (opacity: number) => Promise<void>;
   setOpacityOpen: (open: boolean) => void;
@@ -250,6 +290,10 @@ export const useHudStore = create<HudStoreState>((set, get) => {
   switcherOpen: false,
   opacityOpen: false,
   settingsOpen: false,
+  activityOpen: false,
+  activityLogs: [],
+  activityLoading: false,
+  activityLoadedProjectId: null,
   obsidianSyncStatus: null,
 
   bootstrap: async () => {
@@ -327,6 +371,9 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       if (get().settingsOpen || get().obsidianSyncStatus?.enabled) {
         void get().loadObsidianStatus();
       }
+      if (get().activityOpen && data.settings.activeProjectId) {
+        void get().loadActivityLogs(data.settings.activeProjectId);
+      }
     } catch {
       // Quiet background refresh: ignore transient errors so active UI is not disrupted.
     }
@@ -343,6 +390,14 @@ export const useHudStore = create<HudStoreState>((set, get) => {
         set((state) => ({
           error: null,
           selectedTaskId: null,
+          activityLogs:
+            state.activityLoadedProjectId === detail.project.id
+              ? state.activityLogs
+              : [],
+          activityLoadedProjectId:
+            state.activityLoadedProjectId === detail.project.id
+              ? state.activityLoadedProjectId
+              : null,
           settings: {
             ...state.settings,
             activeProjectId: detail.project.id,
@@ -350,6 +405,9 @@ export const useHudStore = create<HudStoreState>((set, get) => {
           projects: upsertProjectSummary(state.projects, detail.project),
           activeTasks: detail.tasks,
         }));
+        if (get().activityOpen) {
+          void get().loadActivityLogs(detail.project.id);
+        }
       } catch (err: unknown) {
         if (seq === activeProjectSeq) {
           set({ error: normalizeIpcError(err) });
@@ -416,6 +474,15 @@ export const useHudStore = create<HudStoreState>((set, get) => {
           error: null,
           selectedTaskId:
             wasActive || nextActiveId === null ? null : state.selectedTaskId,
+          activityLogs:
+            wasActive || state.activityLoadedProjectId === id
+              ? []
+              : state.activityLogs,
+          activityLoadedProjectId:
+            wasActive || state.activityLoadedProjectId === id
+              ? null
+              : state.activityLoadedProjectId,
+          activityOpen: nextActiveId === null ? false : state.activityOpen,
           projects: state.projects.filter((project) => project.id !== id),
           settings:
             isLatestProjectSwitch || wasActive || nextActiveId === null
@@ -446,6 +513,9 @@ export const useHudStore = create<HudStoreState>((set, get) => {
             projects: upsertProjectSummary(state.projects, detail.project),
             activeTasks: detail.tasks,
           }));
+          if (get().activityOpen) {
+            void get().loadActivityLogs(detail.project.id);
+          }
         }
       } catch (err: unknown) {
         set({ error: normalizeIpcError(err) });
@@ -457,6 +527,27 @@ export const useHudStore = create<HudStoreState>((set, get) => {
     return runLocalMutation(async () => {
       try {
         const updated = await ipc.projectUpdateContext({ id, contextNote });
+        set((state) => ({
+          error: null,
+          projects: upsertProjectSummary(state.projects, updated),
+        }));
+        return updated;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
+  },
+
+  setProjectWorkspacePath: async (id: string, workspacePath: string | null) => {
+    return runLocalMutation(async () => {
+      try {
+        const trimmed = workspacePath?.trim() ?? '';
+        const normalizedPath = trimmed.length > 0 ? trimmed : null;
+        const updated = await ipc.projectSetWorkspacePath({
+          id,
+          workspacePath: normalizedPath,
+        });
         set((state) => ({
           error: null,
           projects: upsertProjectSummary(state.projects, updated),
@@ -578,6 +669,126 @@ export const useHudStore = create<HudStoreState>((set, get) => {
     });
   },
 
+  createSubtask: async (
+    parentTaskId: string,
+    title: string,
+    description?: string,
+  ) => {
+    const parentTask = get().activeTasks.find((task) => task.id === parentTaskId);
+    const targetProjectId =
+      parentTask?.projectId ?? get().settings.activeProjectId;
+    if (!targetProjectId) {
+      set({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'No active project selected',
+        },
+      });
+      return null;
+    }
+
+    return runLocalMutation(async () => {
+      try {
+        const created = await ipc.taskCreateSubtask({
+          projectId: targetProjectId,
+          parentTaskId,
+          title,
+          description,
+        });
+
+        set((state) => {
+          if (targetProjectId === state.settings.activeProjectId) {
+            const nextTasks = [...state.activeTasks, created];
+            return {
+              error: null,
+              activeTasks: nextTasks,
+              projects: syncProjectSummaryFromTasks(
+                state.projects,
+                targetProjectId,
+                nextTasks,
+              ),
+            };
+          }
+
+          return {
+            error: null,
+            projects: state.projects.map((project) =>
+              project.id === targetProjectId
+                ? {
+                    ...project,
+                    openTaskCount: project.openTaskCount + 1,
+                    updatedAt: created.updatedAt,
+                  }
+                : project,
+            ),
+          };
+        });
+
+        return created;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
+  },
+
+  breakDownTask: async (parentTaskId: string, subtasks: SubtaskInput[]) => {
+    return runLocalMutation(async () => {
+      try {
+        const created = await ipc.taskBreakDown({
+          parentTaskId,
+          subtasks,
+        });
+        const targetProjectId =
+          created[0]?.projectId ??
+          get().activeTasks.find((task) => task.id === parentTaskId)?.projectId ??
+          get().settings.activeProjectId;
+
+        if (targetProjectId && created.length > 0) {
+          set((state) => {
+            if (targetProjectId === state.settings.activeProjectId) {
+              const nextTasks = [...state.activeTasks, ...created];
+              return {
+                error: null,
+                activeTasks: nextTasks,
+                projects: syncProjectSummaryFromTasks(
+                  state.projects,
+                  targetProjectId,
+                  nextTasks,
+                ),
+              };
+            }
+
+            return {
+              error: null,
+              projects: state.projects.map((project) =>
+                project.id === targetProjectId
+                  ? {
+                      ...project,
+                      openTaskCount: project.openTaskCount + created.length,
+                      updatedAt: created[created.length - 1]?.updatedAt ?? project.updatedAt,
+                    }
+                  : project,
+              ),
+            };
+          });
+
+          if (
+            get().activityOpen &&
+            targetProjectId === get().settings.activeProjectId
+          ) {
+            void get().loadActivityLogs(targetProjectId);
+          }
+        }
+
+        return created;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
+  },
+
   updateTaskTitle: async (id: string, title: string) => {
     return runLocalMutation(async () => {
       try {
@@ -611,7 +822,9 @@ export const useHudStore = create<HudStoreState>((set, get) => {
           const nextToast =
             state.undoToast?.taskId === updated.id
               ? { ...state.undoToast, title: updated.title }
-              : state.undoToast;
+              : state.undoToast?.autoCompletedParentId === updated.id
+                ? { ...state.undoToast, autoCompletedParentTitle: updated.title }
+                : state.undoToast;
 
           return {
             error: null,
@@ -661,7 +874,9 @@ export const useHudStore = create<HudStoreState>((set, get) => {
           const nextToast =
             state.undoToast?.taskId === updated.id
               ? { ...state.undoToast, title: updated.title }
-              : state.undoToast;
+              : state.undoToast?.autoCompletedParentId === updated.id
+                ? { ...state.undoToast, autoCompletedParentTitle: updated.title }
+                : state.undoToast;
 
           return {
             error: null,
@@ -683,6 +898,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       selectedTaskId: taskId,
       opacityOpen: false,
       settingsOpen: false,
+      activityOpen: false,
     });
   },
 
@@ -697,6 +913,15 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       try {
         const result = await ipc.taskToggleDone({ id, isDone });
         const updatedTask = result.tasks.find((task) => task.id === id);
+        const autoCompletedParentId = result.autoCompletedParentId ?? null;
+        const parentPreviousWasPinned = result.parentPreviousWasPinned === true;
+        const autoCompletedParentTitle = autoCompletedParentId
+          ? (result.tasks.find((task) => task.id === autoCompletedParentId)
+              ?.title ??
+            get().activeTasks.find((task) => task.id === autoCompletedParentId)
+              ?.title ??
+            null)
+          : null;
 
         let nextToast = get().undoToast;
 
@@ -710,6 +935,9 @@ export const useHudStore = create<HudStoreState>((set, get) => {
             taskId: id,
             title,
             previousWasPinned: result.previousWasPinned,
+            autoCompletedParentId,
+            autoCompletedParentTitle,
+            parentPreviousWasPinned,
             expiresAt,
           };
 
@@ -724,7 +952,10 @@ export const useHudStore = create<HudStoreState>((set, get) => {
               set({ undoToast: null });
             }
           }, HUD_TIMINGS.UNDO_DURATION_MS);
-        } else if (nextToast?.taskId === id) {
+        } else if (
+          nextToast?.taskId === id ||
+          nextToast?.autoCompletedParentId === id
+        ) {
           clearUndoTimer();
           nextToast = null;
         }
@@ -738,6 +969,14 @@ export const useHudStore = create<HudStoreState>((set, get) => {
               : state.activeTasks,
           undoToast: nextToast,
         }));
+
+        if (
+          autoCompletedParentId &&
+          get().activityOpen &&
+          result.project.id === get().settings.activeProjectId
+        ) {
+          void get().loadActivityLogs(result.project.id);
+        }
       } catch (err: unknown) {
         set({ error: normalizeIpcError(err) });
       }
@@ -755,11 +994,17 @@ export const useHudStore = create<HudStoreState>((set, get) => {
 
     await runLocalMutation(async () => {
       try {
-        const result = await ipc.taskToggleDone({
-          id: toast.taskId,
-          isDone: false,
-          restorePinned: toast.previousWasPinned,
-        });
+        const result = toast.autoCompletedParentId
+          ? await ipc.taskUndoAutoComplete({
+              subtaskId: toast.taskId,
+              autoCompletedParentId: toast.autoCompletedParentId,
+              parentPreviousWasPinned: Boolean(toast.parentPreviousWasPinned),
+            })
+          : await ipc.taskToggleDone({
+              id: toast.taskId,
+              isDone: false,
+              restorePinned: toast.previousWasPinned,
+            });
 
         set((state) => ({
           error: null,
@@ -844,7 +1089,9 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       try {
         const updatedTasks = await ipc.taskDelete({ id });
         const prevToast = get().undoToast;
-        if (prevToast?.taskId === id) {
+        const shouldClearToast =
+          prevToast?.taskId === id || prevToast?.autoCompletedParentId === id;
+        if (shouldClearToast) {
           clearUndoTimer();
         }
 
@@ -863,7 +1110,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
                 updatedTasks,
               )
             : state.projects,
-          undoToast: prevToast?.taskId === id ? null : state.undoToast,
+          undoToast: shouldClearToast ? null : state.undoToast,
         }));
       } catch (err: unknown) {
         set({ error: normalizeIpcError(err) });
@@ -971,6 +1218,123 @@ export const useHudStore = create<HudStoreState>((set, get) => {
     });
   },
 
+  setActivityOpen: (open: boolean) => {
+    set((state) => ({
+      activityOpen: open,
+      opacityOpen: open ? false : state.opacityOpen,
+      settingsOpen: open ? false : state.settingsOpen,
+    }));
+    if (open) {
+      const activeId = get().settings.activeProjectId;
+      if (activeId) {
+        void get().loadActivityLogs(activeId);
+      }
+    }
+  },
+
+  toggleActivityOpen: () => {
+    const next = !get().activityOpen;
+    get().setActivityOpen(next);
+  },
+
+  loadActivityLogs: async (
+    projectId?: string,
+    options?: { limit?: number; eventType?: string },
+  ) => {
+    const targetProjectId = projectId ?? get().settings.activeProjectId;
+    if (!targetProjectId) {
+      set({
+        activityLogs: [],
+        activityLoading: false,
+        activityLoadedProjectId: null,
+      });
+      return [];
+    }
+
+    const seq = ++activityLoadSeq;
+    set({ activityLoading: true });
+    try {
+      const logs = await ipc.activityList({
+        projectId: targetProjectId,
+        limit: options?.limit,
+        eventType: options?.eventType,
+      });
+      if (seq !== activityLoadSeq) {
+        return logs;
+      }
+      if (get().settings.activeProjectId !== targetProjectId) {
+        set({ activityLoading: false });
+        return logs;
+      }
+      set({
+        error: null,
+        activityLogs: logs,
+        activityLoading: false,
+        activityLoadedProjectId: targetProjectId,
+      });
+      return logs;
+    } catch (err: unknown) {
+      if (seq === activityLoadSeq) {
+        set({
+          activityLoading: false,
+          error: normalizeIpcError(err),
+        });
+      }
+      return null;
+    }
+  },
+
+  logActivity: async (
+    summary: string,
+    options?: {
+      projectId?: string;
+      eventType?: string;
+      source?: string;
+      taskId?: string;
+    },
+  ) => {
+    const targetProjectId =
+      options?.projectId ?? get().settings.activeProjectId;
+    if (!targetProjectId) {
+      set({
+        error: {
+          code: 'VALIDATION_ERROR',
+          message: 'No active project selected',
+        },
+      });
+      return null;
+    }
+
+    return runLocalMutation(async () => {
+      try {
+        const entry = await ipc.activityLog({
+          projectId: targetProjectId,
+          summary,
+          eventType: options?.eventType,
+          source: options?.source,
+          taskId: options?.taskId,
+        });
+        set((state) => {
+          if (targetProjectId !== state.settings.activeProjectId) {
+            return { error: null };
+          }
+          const deduped = state.activityLogs.filter(
+            (existing) => existing.id !== entry.id,
+          );
+          return {
+            error: null,
+            activityLogs: [entry, ...deduped],
+            activityLoadedProjectId: targetProjectId,
+          };
+        });
+        return entry;
+      } catch (err: unknown) {
+        set({ error: normalizeIpcError(err) });
+        return null;
+      }
+    });
+  },
+
   setOpacity: async (opacity: number) => {
     const clamped = clampOpacity(opacity);
     const seq = ++opacityRequestSeq;
@@ -1008,6 +1372,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
     set((state) => ({
       opacityOpen: open,
       settingsOpen: open ? false : state.settingsOpen,
+      activityOpen: open ? false : state.activityOpen,
     }));
   },
 
@@ -1017,6 +1382,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       return {
         opacityOpen: next,
         settingsOpen: next ? false : state.settingsOpen,
+        activityOpen: next ? false : state.activityOpen,
       };
     });
   },
@@ -1025,6 +1391,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
     set((state) => ({
       settingsOpen: open,
       opacityOpen: open ? false : state.opacityOpen,
+      activityOpen: open ? false : state.activityOpen,
     }));
   },
 
@@ -1034,6 +1401,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       return {
         settingsOpen: next,
         opacityOpen: next ? false : state.opacityOpen,
+        activityOpen: next ? false : state.activityOpen,
       };
     });
   },
@@ -1049,6 +1417,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       selectedTaskId: mode === 'pill' ? null : state.selectedTaskId,
       opacityOpen: mode === 'pill' ? false : state.opacityOpen,
       settingsOpen: mode === 'pill' ? false : state.settingsOpen,
+      activityOpen: mode === 'pill' ? false : state.activityOpen,
     }));
 
     await runLocalMutation(async () => {
@@ -1089,6 +1458,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       selectedTaskId: mode === 'pill' ? null : state.selectedTaskId,
       opacityOpen: mode === 'pill' ? false : state.opacityOpen,
       settingsOpen: mode === 'pill' ? false : state.settingsOpen,
+      activityOpen: mode === 'pill' ? false : state.activityOpen,
     }));
   },
 
@@ -1188,6 +1558,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       },
       opacityOpen: enabled ? false : state.opacityOpen,
       settingsOpen: enabled ? false : state.settingsOpen,
+      activityOpen: enabled ? false : state.activityOpen,
     }));
 
     await runLocalMutation(async () => {
@@ -1229,6 +1600,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       },
       opacityOpen: enabled ? false : state.opacityOpen,
       settingsOpen: enabled ? false : state.settingsOpen,
+      activityOpen: enabled ? false : state.activityOpen,
     }));
   },
 
@@ -1467,6 +1839,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       selectedTaskId: null,
       opacityOpen: false,
       settingsOpen: false,
+      activityOpen: false,
       switcherOpen: false,
     });
     try {
@@ -1482,6 +1855,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       selectedTaskId: null,
       opacityOpen: false,
       settingsOpen: false,
+      activityOpen: false,
       switcherOpen: false,
     });
     try {
@@ -1497,6 +1871,7 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       selectedTaskId: null,
       opacityOpen: false,
       settingsOpen: false,
+      activityOpen: false,
     });
   },
 

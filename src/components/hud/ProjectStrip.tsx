@@ -1,5 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Pencil, Plus, Trash2, X } from 'lucide-react';
+import {
+  Check,
+  FolderGit2,
+  History,
+  Pencil,
+  Plus,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { useEscapeLayer } from '../../hooks/useEscapeLayer';
 import {
   DEFAULT_PROJECT_COLOR,
@@ -20,8 +28,14 @@ export interface ProjectStripProps {
   onSelectProject: (id: string) => void;
   onCreateProject: (name: string, color: string) => Promise<unknown> | void;
   onUpdateProject: (input: ProjectUpdateInput) => Promise<unknown> | void;
+  onSetWorkspacePath?: (
+    id: string,
+    workspacePath: string | null,
+  ) => Promise<ProjectSummaryDto | null> | void;
   onDeleteProject: (id: string) => Promise<unknown> | void;
   onOpenSwitcher?: () => void;
+  activityOpen?: boolean;
+  onToggleActivity?: () => void;
 }
 
 const STATUS_ORDER: Record<ProjectStatus, number> = {
@@ -59,8 +73,11 @@ export function ProjectStrip({
   onSelectProject,
   onCreateProject,
   onUpdateProject,
+  onSetWorkspacePath,
   onDeleteProject,
   onOpenSwitcher,
+  activityOpen = false,
+  onToggleActivity,
 }: ProjectStripProps) {
   const [managerOpen, setManagerOpen] = useState(false);
   const [creatorOpen, setCreatorOpen] = useState(false);
@@ -76,6 +93,7 @@ export function ProjectStrip({
   const [editName, setEditName] = useState('');
   const [editColor, setEditColor] = useState<string>(DEFAULT_PROJECT_COLOR);
   const [editStatus, setEditStatus] = useState<ProjectStatus>('active');
+  const [editWorkspacePath, setEditWorkspacePath] = useState('');
 
   // Inline delete confirmation state inside manager popover
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -190,21 +208,37 @@ export function ProjectStrip({
     setEditName(project.name);
     setEditColor(project.color);
     setEditStatus(project.status);
+    setEditWorkspacePath(project.workspacePath ?? '');
   };
 
-  const handleSaveEdit = async (projectId: string) => {
+  const handleSaveEdit = async (project: ProjectSummaryDto) => {
     const trimmed = editName.trim();
     if (!trimmed) {
       return;
     }
     setSubmitting(true);
     try {
-      await onUpdateProject({
-        id: projectId,
+      const updatedProject = await onUpdateProject({
+        id: project.id,
         name: trimmed,
         color: editColor,
         status: editStatus,
       });
+      if (updatedProject === null) {
+        return;
+      }
+
+      if (onSetWorkspacePath) {
+        const nextWorkspace = editWorkspacePath.trim() || null;
+        const prevWorkspace = project.workspacePath?.trim() || null;
+        if (nextWorkspace !== prevWorkspace) {
+          const bound = await onSetWorkspacePath(project.id, nextWorkspace);
+          if (bound === null) {
+            return;
+          }
+        }
+      }
+
       setEditingId(null);
     } finally {
       setSubmitting(false);
@@ -285,6 +319,27 @@ export function ProjectStrip({
         >
           <Plus className="h-3 w-3" strokeWidth={2.2} />
         </button>
+
+        {onToggleActivity && activeProjectId ? (
+          <button
+            type="button"
+            onClick={() => {
+              setManagerOpen(false);
+              setCreatorOpen(false);
+              onToggleActivity();
+            }}
+            aria-expanded={activityOpen}
+            aria-label="Toggle activity log"
+            title="Project Activity Log"
+            className={`inline-flex h-[24px] w-[24px] shrink-0 cursor-pointer items-center justify-center rounded-[6px] border text-[11px] transition-colors ${
+              activityOpen
+                ? 'border-[var(--amber-border)] bg-[var(--amber-dim)] text-[var(--amber-light)]'
+                : 'border-[rgba(255,255,255,0.06)] bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            <History className="h-3 w-3" strokeWidth={2} />
+          </button>
+        ) : null}
       </div>
 
       {creatorOpen && (
@@ -465,11 +520,48 @@ export function ProjectStrip({
                               onKeyDown={(event) => {
                                 if (event.key === 'Enter') {
                                   event.preventDefault();
-                                  void handleSaveEdit(project.id);
+                                  void handleSaveEdit(project);
                                 }
                               }}
                               className="mb-2 w-full rounded-[4px] border border-[rgba(255,255,255,0.12)] bg-[#14171c] px-2 py-1 text-[11.5px] text-[var(--text-primary)] focus:border-[var(--amber-border)] focus:outline-none"
                             />
+
+                            {onSetWorkspacePath ? (
+                              <div className="mb-2 flex items-center gap-1 rounded-[4px] border border-[rgba(255,255,255,0.10)] bg-[#14171c] px-1.5 py-1 focus-within:border-[var(--amber-border)]">
+                                <FolderGit2
+                                  className="h-3 w-3 shrink-0 text-[var(--text-muted)]"
+                                  aria-hidden="true"
+                                />
+                                <input
+                                  type="text"
+                                  value={editWorkspacePath}
+                                  maxLength={HUD_LIMITS.WORKSPACE_PATH_MAX}
+                                  onChange={(event) =>
+                                    setEditWorkspacePath(event.target.value)
+                                  }
+                                  onKeyDown={(event) => {
+                                    if (event.key === 'Enter') {
+                                      event.preventDefault();
+                                      void handleSaveEdit(project);
+                                    }
+                                  }}
+                                  placeholder="Workspace path (optional)..."
+                                  aria-label="Workspace path"
+                                  className="min-w-0 flex-1 bg-transparent font-mono text-[10.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                                />
+                                {editWorkspacePath.length > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditWorkspacePath('')}
+                                    aria-label="Clear workspace path"
+                                    title="Clear workspace path"
+                                    className="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded-[3px] text-[var(--text-muted)] hover:bg-white/10 hover:text-[var(--text-primary)]"
+                                  >
+                                    <X className="h-2.5 w-2.5" />
+                                  </button>
+                                ) : null}
+                              </div>
+                            ) : null}
 
                             <div className="mb-2 flex items-center justify-between gap-2">
                               <div className="flex items-center gap-1">
@@ -528,7 +620,7 @@ export function ProjectStrip({
                               <button
                                 type="button"
                                 disabled={submitting || !editName.trim()}
-                                onClick={() => void handleSaveEdit(project.id)}
+                                onClick={() => void handleSaveEdit(project)}
                                 className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] border border-[var(--amber-border)] bg-[var(--amber-dim)] px-2 py-0.5 text-[10.5px] font-semibold text-[var(--amber-light)] hover:bg-[rgba(245,158,11,0.24)] disabled:opacity-50"
                               >
                                 <Check className="h-2.5 w-2.5" />
@@ -604,6 +696,17 @@ export function ProjectStrip({
                             >
                               {STATUS_META[project.status].label}
                             </span>
+                            {project.workspacePath ? (
+                              <span
+                                title={`Workspace: ${project.workspacePath}`}
+                                className="inline-flex shrink-0 items-center text-[var(--text-muted)]"
+                              >
+                                <FolderGit2
+                                  className="h-3 w-3"
+                                  aria-hidden="true"
+                                />
+                              </span>
+                            ) : null}
                           </button>
 
                           <span className="hud-tabular shrink-0 font-mono text-[10px] text-[var(--text-muted)]">

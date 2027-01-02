@@ -4,6 +4,7 @@ import { AlertCircle, AlertTriangle, Ghost, X } from 'lucide-react';
 import type { UseFocusTimerReturn } from '../../hooks/useFocusTimer';
 import { DEFAULT_HOTKEYS } from '../../lib/constants';
 import type {
+  ActivityLogDto,
   AppErrorDto,
   HotkeysDto,
   ObsidianSyncStatusDto,
@@ -14,6 +15,7 @@ import type {
 } from '../../types/hud';
 import { IconButton } from '../ui/IconButton';
 import { Kbd } from '../ui/Kbd';
+import { ActivityLogDrawer } from './ActivityLogDrawer';
 import { DragHeader } from './DragHeader';
 import { FocusTimerBar } from './FocusTimerBar';
 import { ProjectStrip } from './ProjectStrip';
@@ -61,7 +63,18 @@ export interface ExpandedCardProps {
   onSelectProject: (id: string) => void;
   onCreateProject: (name: string, color: string) => Promise<unknown> | void;
   onUpdateProject: (input: ProjectUpdateInput) => Promise<unknown> | void;
+  onSetWorkspacePath?: (
+    id: string,
+    workspacePath: string | null,
+  ) => Promise<ProjectSummaryDto | null> | void;
   onDeleteProject: (id: string) => Promise<unknown> | void;
+  activityOpen?: boolean;
+  activityLogs?: ActivityLogDto[];
+  activityLoading?: boolean;
+  onToggleActivity?: () => void;
+  onCloseActivity?: () => void;
+  onRefreshActivity?: () => void;
+  onLogActivity?: (summary: string) => Promise<ActivityLogDto | null> | void;
   onDismissWarning: (index: number) => void;
   onClearError?: () => void;
   onOpenSwitcher?: () => void;
@@ -126,7 +139,15 @@ export function ExpandedCard({
   onSelectProject,
   onCreateProject,
   onUpdateProject,
+  onSetWorkspacePath,
   onDeleteProject,
+  activityOpen = false,
+  activityLogs = [],
+  activityLoading = false,
+  onToggleActivity,
+  onCloseActivity,
+  onRefreshActivity,
+  onLogActivity,
   onDismissWarning,
   onClearError,
   onOpenSwitcher,
@@ -135,6 +156,10 @@ export function ExpandedCard({
   undoToastSlot,
 }: ExpandedCardProps) {
   const hasUndoToast = Boolean(undoToastSlot);
+  const activeProject =
+    activeProjectId !== null
+      ? (projects.find((project) => project.id === activeProjectId) ?? null)
+      : null;
   const hotkeyToggle = hotkeys.hotkeyToggle || DEFAULT_HOTKEYS.TOGGLE;
   const hotkeySwitcher = hotkeys.hotkeySwitcher || DEFAULT_HOTKEYS.SWITCHER;
   const hotkeyGhost = hotkeys.hotkeyGhost || DEFAULT_HOTKEYS.GHOST;
@@ -211,9 +236,24 @@ export function ExpandedCard({
           onSelectProject={onSelectProject}
           onCreateProject={onCreateProject}
           onUpdateProject={onUpdateProject}
+          onSetWorkspacePath={onSetWorkspacePath}
           onDeleteProject={onDeleteProject}
           onOpenSwitcher={onOpenSwitcher}
+          activityOpen={activityOpen}
+          onToggleActivity={onToggleActivity}
         />
+
+        {activityOpen && onCloseActivity ? (
+          <ActivityLogDrawer
+            open={activityOpen}
+            project={activeProject}
+            logs={activityLogs}
+            loading={activityLoading}
+            onClose={onCloseActivity}
+            onRefresh={onRefreshActivity}
+            onLogNote={onLogActivity}
+          />
+        ) : null}
 
         {warnings.length > 0 && (
           <div className="flex shrink-0 flex-col gap-1 px-3 pb-1.5">

@@ -1,4 +1,4 @@
-import { Check, FileText, Zap } from 'lucide-react';
+import { Check, FileText, ListChecks, Zap } from 'lucide-react';
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { HUD_LIMITS } from '../../lib/constants';
 import type { TaskDto } from '../../types/hud';
@@ -6,6 +6,7 @@ import type { TaskDto } from '../../types/hud';
 export interface NextActionHeroProps {
   task: TaskDto | null;
   hasAnyTasks?: boolean;
+  subtaskCount?: { done: number; total: number } | null;
   onComplete: (taskId: string) => void;
   onUpdateTitle?: (taskId: string, title: string) => void;
   onOpenDetail?: (taskId: string) => void;
@@ -14,6 +15,7 @@ export interface NextActionHeroProps {
 export function NextActionHero({
   task,
   hasAnyTasks,
+  subtaskCount = null,
   onComplete,
   onUpdateTitle,
   onOpenDetail,
@@ -84,6 +86,21 @@ export function NextActionHero({
         </span>
         {task ? (
           <div className="flex items-center gap-1.5">
+            {subtaskCount && subtaskCount.total > 0 ? (
+              <span
+                title={`${subtaskCount.done} of ${subtaskCount.total} subtasks completed`}
+                className={`hud-tabular inline-flex items-center gap-0.5 rounded-[4px] border px-1.5 py-[1px] font-mono text-[9.5px] font-medium normal-case tracking-[0.02em] ${
+                  subtaskCount.done === subtaskCount.total
+                    ? 'border-[rgba(16,185,129,0.28)] bg-[rgba(16,185,129,0.12)] text-[#6ee7b7]'
+                    : 'border-[rgba(255,255,255,0.08)] bg-[rgba(255,255,255,0.04)] text-[var(--text-secondary)]'
+                }`}
+              >
+                <ListChecks className="h-[9.5px] w-[9.5px]" aria-hidden="true" />
+                <span>
+                  {subtaskCount.done}/{subtaskCount.total}
+                </span>
+              </span>
+            ) : null}
             {onOpenDetail ? (
               <button
                 type="button"

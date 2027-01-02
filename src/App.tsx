@@ -71,6 +71,9 @@ export default function App() {
   const switcherOpen = useHudStore((state) => state.switcherOpen);
   const opacityOpen = useHudStore((state) => state.opacityOpen);
   const settingsOpen = useHudStore((state) => state.settingsOpen);
+  const activityOpen = useHudStore((state) => state.activityOpen);
+  const activityLogs = useHudStore((state) => state.activityLogs);
+  const activityLoading = useHudStore((state) => state.activityLoading);
   const obsidianSyncStatus = useHudStore((state) => state.obsidianSyncStatus);
   const activeProject = useHudStore(selectActiveProject);
 
@@ -83,8 +86,12 @@ export default function App() {
   const updateProject = useHudStore((state) => state.updateProject);
   const deleteProject = useHudStore((state) => state.deleteProject);
   const updateContextNote = useHudStore((state) => state.updateContextNote);
+  const setProjectWorkspacePath = useHudStore(
+    (state) => state.setProjectWorkspacePath,
+  );
 
   const createTask = useHudStore((state) => state.createTask);
+  const createSubtask = useHudStore((state) => state.createSubtask);
   const updateTaskTitle = useHudStore((state) => state.updateTaskTitle);
   const updateTaskDetails = useHudStore((state) => state.updateTaskDetails);
   const openTaskDetail = useHudStore((state) => state.openTaskDetail);
@@ -95,6 +102,10 @@ export default function App() {
   const pinTaskAsNext = useHudStore((state) => state.pinTaskAsNext);
   const deleteTask = useHudStore((state) => state.deleteTask);
   const reorderTasks = useHudStore((state) => state.reorderTasks);
+  const setActivityOpen = useHudStore((state) => state.setActivityOpen);
+  const toggleActivityOpen = useHudStore((state) => state.toggleActivityOpen);
+  const loadActivityLogs = useHudStore((state) => state.loadActivityLogs);
+  const logActivity = useHudStore((state) => state.logActivity);
 
   const setOpacity = useHudStore((state) => state.setOpacity);
   const setOpacityOpen = useHudStore((state) => state.setOpacityOpen);
@@ -237,6 +248,14 @@ export default function App() {
     [activeTasks, selectedTaskId],
   );
 
+  const selectedTaskSubtasks = useMemo(
+    () =>
+      selectedTask && !selectedTask.parentTaskId
+        ? activeTasks.filter((task) => task.parentTaskId === selectedTask.id)
+        : [],
+    [activeTasks, selectedTask],
+  );
+
   useWindowHeightSync({
     containerRef,
     mode: settings.hudMode,
@@ -248,6 +267,28 @@ export default function App() {
 
   const nextAction = useMemo(
     () => computeNextAction(activeTasks),
+    [activeTasks],
+  );
+
+  const nextActionSubtaskCount = useMemo(() => {
+    if (!nextAction) {
+      return null;
+    }
+    let done = 0;
+    let total = 0;
+    for (const task of activeTasks) {
+      if (task.parentTaskId === nextAction.id) {
+        total += 1;
+        if (task.isDone) {
+          done += 1;
+        }
+      }
+    }
+    return total > 0 ? { done, total } : null;
+  }, [activeTasks, nextAction]);
+
+  const hasRootTasks = useMemo(
+    () => activeTasks.some((task) => !task.parentTaskId),
     [activeTasks],
   );
 
@@ -285,6 +326,32 @@ export default function App() {
   const handleSaveContextNote = useCallback(
     (projectId: string, note: string) => updateContextNote(projectId, note),
     [updateContextNote],
+  );
+
+  const handleSetWorkspacePath = useCallback(
+    (projectId: string, workspacePath: string | null) =>
+      setProjectWorkspacePath(projectId, workspacePath),
+    [setProjectWorkspacePath],
+  );
+
+  const handleCreateSubtask = useCallback(
+    (parentTaskId: string, title: string) =>
+      createSubtask(parentTaskId, title),
+    [createSubtask],
+  );
+
+  const handleCloseActivity = useCallback(() => {
+    setActivityOpen(false);
+  }, [setActivityOpen]);
+
+  const handleRefreshActivity = useCallback(() => {
+    void loadActivityLogs();
+  }, [loadActivityLogs]);
+
+  const handleLogActivityNote = useCallback(
+    (summary: string) =>
+      logActivity(summary, { eventType: 'note', source: 'hud' }),
+    [logActivity],
   );
 
   const handleCompleteNextAction = useCallback(
@@ -472,11 +539,15 @@ export default function App() {
           project={activeProject}
           isNextAction={nextAction?.id === selectedTask.id}
           ghostMode={settings.ghostMode}
+          subtasks={selectedTaskSubtasks}
           onBack={closeTaskDetail}
           onUpdateDetails={handleUpdateTaskDetails}
           onToggleDone={handleToggleTaskDone}
           onPinAsNext={handlePinTaskAsNext}
           onDelete={handleDeleteTask}
+          onCreateSubtask={handleCreateSubtask}
+          onToggleSubtaskDone={handleToggleTaskDone}
+          onDeleteSubtask={handleDeleteTask}
           undoToastSlot={undoToastElement}
         />
       ) : settings.hudMode === 'pill' ? (
@@ -530,7 +601,15 @@ export default function App() {
           onSelectProject={handleSelectProject}
           onCreateProject={handleCreateProject}
           onUpdateProject={handleUpdateProject}
+          onSetWorkspacePath={handleSetWorkspacePath}
           onDeleteProject={handleDeleteProject}
+          activityOpen={activityOpen}
+          activityLogs={activityLogs}
+          activityLoading={activityLoading}
+          onToggleActivity={toggleActivityOpen}
+          onCloseActivity={handleCloseActivity}
+          onRefreshActivity={handleRefreshActivity}
+          onLogActivity={handleLogActivityNote}
           onDismissWarning={dismissWarning}
           onClearError={clearError}
           onOpenSwitcher={handleOpenSwitcher}
@@ -541,7 +620,8 @@ export default function App() {
             <>
               <NextActionHero
                 task={nextAction}
-                hasAnyTasks={activeTasks.length > 0}
+                hasAnyTasks={hasRootTasks}
+                subtaskCount={nextActionSubtaskCount}
                 onComplete={handleCompleteNextAction}
                 onUpdateTitle={handleUpdateTaskTitle}
                 onOpenDetail={handleOpenTaskDetail}

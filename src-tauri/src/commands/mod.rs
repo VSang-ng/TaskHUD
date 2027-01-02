@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod bootstrap;
 pub mod projects;
 pub mod sync;

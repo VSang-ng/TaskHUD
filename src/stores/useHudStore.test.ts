@@ -3,12 +3,13 @@ import { DEFAULT_HOTKEYS, HUD_OPACITY, HUD_TIMINGS } from '../lib/constants';
 import { registerFlushHandler } from '../lib/flushRegistry';
 import { IpcError, ipc } from '../lib/ipc';
 import type {
+  ActivityLogDto,
   HudBootstrapDto,
   HudSettingsDto,
   ProjectSummaryDto,
   TaskDto,
 } from '../types/hud';
-import { useHudStore } from './useHudStore';
+import { computeNextAction, useHudStore } from './useHudStore';
 
 vi.mock('../lib/ipc', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../lib/ipc')>();
@@ -19,15 +20,21 @@ vi.mock('../lib/ipc', async (importOriginal) => {
       projectCreate: vi.fn(),
       projectUpdate: vi.fn(),
       projectUpdateContext: vi.fn(),
+      projectSetWorkspacePath: vi.fn(),
       projectDelete: vi.fn(),
       projectSetActive: vi.fn(),
       taskCreate: vi.fn(),
+      taskCreateSubtask: vi.fn(),
+      taskBreakDown: vi.fn(),
       taskUpdateTitle: vi.fn(),
       taskUpdateDetails: vi.fn(),
       taskToggleDone: vi.fn(),
+      taskUndoAutoComplete: vi.fn(),
       taskPinAsNext: vi.fn(),
       taskDelete: vi.fn(),
       taskReorder: vi.fn(),
+      activityList: vi.fn(),
+      activityLog: vi.fn(),
       settingsUpdateOpacity: vi.fn(),
       settingsSetAutostart: vi.fn(),
       settingsUpdateHotkeys: vi.fn(),
@@ -120,6 +127,10 @@ function resetStore(): void {
     switcherOpen: false,
     opacityOpen: false,
     settingsOpen: false,
+    activityOpen: false,
+    activityLogs: [],
+    activityLoading: false,
+    activityLoadedProjectId: null,
     obsidianSyncStatus: null,
   });
 }
@@ -869,5 +880,211 @@ describe('useHudStore', () => {
     } finally {
       unregister();
     }
+  });
+
+  it('computeNextAction() strictly ignores open subtasks and only considers open root tasks', () => {
+    const doneRoot = makeTask({
+      id: 'root-done',
+      title: 'Done root',
+      isDone: true,
+      sortOrder: 0,
+    });
+    const openSubtask = makeTask({
+      id: 'sub-open',
+      parentTaskId: 'root-done',
+      title: 'Open subtask with lowest sort order',
+      isDone: false,
+      sortOrder: 1,
+    });
+    const openRoot = makeTask({
+      id: 'root-open',
+      title: 'Open root',
+      isDone: false,
+      sortOrder: 200,
+    });
+
+    expect(computeNextAction([doneRoot, openSubtask, openRoot])?.id).toBe(
+      'root-open',
+    );
+    expect(computeNextAction([doneRoot, openSubtask])).toBeNull();
+  });
+
+  it('toggleTaskDone() + undoLastComplete() uses atomic taskUndoAutoComplete when parent auto-completes', async () => {
+    const parent = makeTask({
+      id: 'root-1',
+      title: 'Ship v1.6',
+      isPinnedNext: true,
+    });
+    const sub = makeTask({
+      id: 'sub-1',
+      parentTaskId: 'root-1',
+      title: 'Last subtask',
+      sortOrder: 100,
+    });
+    const proj = makeProject({
+      openTaskCount: 2,
+      doneTaskCount: 0,
+      nextAction: parent,
+    });
+
+    useHudStore.setState({
+      settings: makeSettings({ activeProjectId: 'proj-1' }),
+      projects: [proj],
+      activeTasks: [parent, sub],
+    });
+
+    const completedParent: TaskDto = {
+      ...parent,
+      isDone: true,
+      isPinnedNext: false,
+      completedAt: 2_000,
+    };
+    const completedSub: TaskDto = {
+      ...sub,
+      isDone: true,
+      completedAt: 2_000,
+    };
+
+    vi.mocked(ipc.taskToggleDone).mockResolvedValueOnce({
+      project: { ...proj, openTaskCount: 0, doneTaskCount: 2, nextAction: null },
+      tasks: [completedParent, completedSub],
+      previousWasPinned: false,
+      autoCompletedParentId: 'root-1',
+      parentPreviousWasPinned: true,
+    });
+    vi.mocked(ipc.taskUndoAutoComplete).mockResolvedValueOnce({
+      project: proj,
+      tasks: [parent, sub],
+      previousWasPinned: false,
+      autoCompletedParentId: null,
+      parentPreviousWasPinned: false,
+    });
+
+    await useHudStore.getState().toggleTaskDone('sub-1', true);
+
+    const toast = useHudStore.getState().undoToast;
+    expect(toast?.taskId).toBe('sub-1');
+    expect(toast?.autoCompletedParentId).toBe('root-1');
+    expect(toast?.autoCompletedParentTitle).toBe('Ship v1.6');
+    expect(toast?.parentPreviousWasPinned).toBe(true);
+
+    await useHudStore.getState().undoLastComplete();
+
+    expect(ipc.taskUndoAutoComplete).toHaveBeenCalledTimes(1);
+    expect(ipc.taskUndoAutoComplete).toHaveBeenCalledWith({
+      subtaskId: 'sub-1',
+      autoCompletedParentId: 'root-1',
+      parentPreviousWasPinned: true,
+    });
+    expect(ipc.taskToggleDone).toHaveBeenCalledTimes(1);
+    expect(useHudStore.getState().undoToast).toBeNull();
+    expect(
+      useHudStore.getState().activeTasks.find((t) => t.id === 'root-1')
+        ?.isPinnedNext,
+    ).toBe(true);
+  });
+
+  it('setProjectWorkspacePath(), createSubtask(), breakDownTask(), and lazy Activity Log actions work cleanly', async () => {
+    const root = makeTask({ id: 'root-1', title: 'Parent task' });
+    const proj = makeProject({
+      id: 'proj-1',
+      workspacePath: null,
+      openTaskCount: 1,
+      nextAction: root,
+    });
+
+    useHudStore.setState({
+      settings: makeSettings({ activeProjectId: 'proj-1' }),
+      projects: [proj],
+      activeTasks: [root],
+    });
+
+    vi.mocked(ipc.projectSetWorkspacePath).mockResolvedValueOnce({
+      ...proj,
+      workspacePath: 'D:\\Projects\\TaskHUD',
+    });
+
+    const bound = await useHudStore
+      .getState()
+      .setProjectWorkspacePath('proj-1', '  D:\\Projects\\TaskHUD  ');
+    expect(ipc.projectSetWorkspacePath).toHaveBeenCalledWith({
+      id: 'proj-1',
+      workspacePath: 'D:\\Projects\\TaskHUD',
+    });
+    expect(bound?.workspacePath).toBe('D:\\Projects\\TaskHUD');
+    expect(useHudStore.getState().projects[0]?.workspacePath).toBe(
+      'D:\\Projects\\TaskHUD',
+    );
+
+    const createdSub = makeTask({
+      id: 'sub-1',
+      parentTaskId: 'root-1',
+      title: 'Subtask A',
+      sortOrder: 100,
+    });
+    vi.mocked(ipc.taskCreateSubtask).mockResolvedValueOnce(createdSub);
+    const subResult = await useHudStore
+      .getState()
+      .createSubtask('root-1', 'Subtask A');
+    expect(subResult?.id).toBe('sub-1');
+    expect(useHudStore.getState().activeTasks).toHaveLength(2);
+    expect(useHudStore.getState().projects[0]?.nextAction?.id).toBe('root-1');
+
+    const brokenDown = [
+      makeTask({
+        id: 'sub-2',
+        parentTaskId: 'root-1',
+        title: 'Subtask B',
+        sortOrder: 200,
+      }),
+    ];
+    vi.mocked(ipc.taskBreakDown).mockResolvedValueOnce(brokenDown);
+    const bdResult = await useHudStore
+      .getState()
+      .breakDownTask('root-1', [{ title: 'Subtask B' }]);
+    expect(bdResult).toHaveLength(1);
+    expect(useHudStore.getState().activeTasks).toHaveLength(3);
+
+    const initialLog: ActivityLogDto = {
+      id: 'log-1',
+      projectId: 'proj-1',
+      taskId: null,
+      eventType: 'task_broken_down',
+      source: 'hud',
+      summary: "Broke down 'Parent task' into 1 subtask(s)",
+      createdAt: 1_700_000_001_000,
+    };
+    const loggedNote: ActivityLogDto = {
+      id: 'log-2',
+      projectId: 'proj-1',
+      taskId: null,
+      eventType: 'note',
+      source: 'hud',
+      summary: 'Manual checkpoint',
+      createdAt: 1_700_000_002_000,
+    };
+
+    vi.mocked(ipc.activityList).mockResolvedValueOnce([initialLog]);
+    vi.mocked(ipc.activityLog).mockResolvedValueOnce(loggedNote);
+
+    // Lazy load on open
+    expect(ipc.activityList).not.toHaveBeenCalled();
+    useHudStore.getState().toggleActivityOpen();
+    await vi.waitFor(() => {
+      expect(useHudStore.getState().activityLogs).toEqual([initialLog]);
+    });
+    expect(ipc.activityList).toHaveBeenCalledWith({
+      projectId: 'proj-1',
+      limit: undefined,
+      eventType: undefined,
+    });
+
+    await useHudStore
+      .getState()
+      .logActivity('Manual checkpoint', { eventType: 'note', source: 'hud' });
+    expect(useHudStore.getState().activityLogs.map((l) => l.id)).toEqual([
+      'log-2',
+      'log-1',
+    ]);
   });
 });

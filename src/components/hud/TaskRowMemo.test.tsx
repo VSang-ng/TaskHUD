@@ -224,4 +224,47 @@ describe('TaskQueue and DoneSection row memoization', () => {
     );
     expect(doneCheckCalls).toHaveLength(3);
   });
+
+  it('re-renders only the affected parent row when a subtask changes and never renders subtasks as rows', () => {
+    const callbacks = {
+      onToggleDone: vi.fn(),
+      onPinAsNext: vi.fn(),
+      onUpdateTitle: vi.fn(),
+      onDelete: vi.fn(),
+      onOpenDetail: vi.fn(),
+      onReorder: vi.fn(),
+    };
+
+    const initialTasks: TaskDto[] = [
+      makeTask('t-next', 'Current Next', { sortOrder: 0 }),
+      makeTask('t-1', 'Parent One', { sortOrder: 100 }),
+      makeTask('t-2', 'Parent Two', { sortOrder: 200 }),
+      makeTask('sub-1', 'Child of One', {
+        parentTaskId: 't-1',
+        sortOrder: 100,
+      }),
+    ];
+
+    const { rerender } = render(
+      <TaskQueue tasks={initialTasks} nextActionId="t-next" {...callbacks} />,
+    );
+
+    expect(sortableCalls.get('t-1')).toBe(1);
+    expect(sortableCalls.get('t-2')).toBe(1);
+    expect(sortableCalls.get('sub-1')).toBeUndefined();
+    expect(screen.getByText('0/1')).toBeInTheDocument();
+
+    // Completing sub-1 updates ONLY parent t-1 (0/1 -> 1/1), skipping t-2.
+    const updatedTasks = initialTasks.map((task) =>
+      task.id === 'sub-1' ? { ...task, isDone: true } : { ...task },
+    );
+    rerender(
+      <TaskQueue tasks={updatedTasks} nextActionId="t-next" {...callbacks} />,
+    );
+
+    expect(sortableCalls.get('t-1')).toBe(2);
+    expect(sortableCalls.get('t-2')).toBe(1);
+    expect(sortableCalls.get('sub-1')).toBeUndefined();
+    expect(screen.getByText('1/1')).toBeInTheDocument();
+  });
 });

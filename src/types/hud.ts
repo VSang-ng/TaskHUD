@@ -22,6 +22,7 @@ export type HudMode = 'pill' | 'expanded';
 export interface TaskDto {
   id: string;
   projectId: string;
+  parentTaskId?: string | null;
   title: string;
   description: string;
   isDone: boolean;
@@ -38,6 +39,7 @@ export interface ProjectSummaryDto {
   color: string;
   status: ProjectStatus;
   contextNote: string;
+  workspacePath?: string | null;
   sortOrder: number;
   openTaskCount: number;
   doneTaskCount: number;
@@ -54,6 +56,18 @@ export interface ProjectDetailUpdateDto {
   project: ProjectSummaryDto;
   tasks: TaskDto[];
   previousWasPinned: boolean;
+  autoCompletedParentId?: string | null;
+  parentPreviousWasPinned?: boolean;
+}
+
+export interface ActivityLogDto {
+  id: string;
+  projectId: string;
+  taskId?: string | null;
+  eventType: string;
+  source: string;
+  summary: string;
+  createdAt: number;
 }
 
 export interface ProjectDeleteResultDto {
@@ -93,6 +107,7 @@ export interface ObsidianSyncStatusDto {
   vaultDir: string | null;
   lastSyncedAt: number | null;
   syncedFiles: number;
+  lastError?: string | null;
 }
 
 export interface HotkeysDto {
@@ -113,6 +128,9 @@ export interface UndoToastState {
   taskId: string;
   title: string;
   previousWasPinned: boolean;
+  autoCompletedParentId?: string | null;
+  autoCompletedParentTitle?: string | null;
+  parentPreviousWasPinned?: boolean;
   expiresAt: number;
 }
 
@@ -135,6 +153,11 @@ export interface ProjectUpdateContextInput {
   contextNote: string;
 }
 
+export interface ProjectSetWorkspacePathInput {
+  id: string;
+  workspacePath: string | null;
+}
+
 export interface ProjectDeleteInput {
   id: string;
 }
@@ -147,6 +170,43 @@ export interface TaskCreateInput {
   projectId: string;
   title: string;
   description?: string;
+}
+
+export interface SubtaskInput {
+  title: string;
+  description?: string;
+}
+
+export interface TaskCreateSubtaskInput {
+  projectId: string;
+  parentTaskId: string;
+  title: string;
+  description?: string;
+}
+
+export interface TaskBreakDownInput {
+  parentTaskId: string;
+  subtasks: SubtaskInput[];
+}
+
+export interface TaskUndoAutoCompleteInput {
+  subtaskId: string;
+  autoCompletedParentId: string;
+  parentPreviousWasPinned: boolean;
+}
+
+export interface ActivityListInput {
+  projectId: string;
+  limit?: number;
+  eventType?: string;
+}
+
+export interface ActivityLogInput {
+  projectId: string;
+  summary: string;
+  eventType?: string;
+  source?: string;
+  taskId?: string;
 }
 
 export interface TaskUpdateTitleInput {

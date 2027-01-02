@@ -20,6 +20,7 @@ import {
   ArrowUp,
   FileText,
   GripVertical,
+  ListChecks,
   Pencil,
   Trash2,
   Zap,
@@ -78,6 +79,8 @@ function buildOrderedOpenIds(
 
 interface SortableTaskRowProps {
   task: TaskDto;
+  subtaskDoneCount: number;
+  subtaskTotalCount: number;
   canMoveUp: boolean;
   canMoveDown: boolean;
   showMoveControls: boolean;
@@ -101,6 +104,8 @@ function areSortableTaskRowPropsEqual(
 
   return (
     isSameTask &&
+    prev.subtaskDoneCount === next.subtaskDoneCount &&
+    prev.subtaskTotalCount === next.subtaskTotalCount &&
     prev.canMoveUp === next.canMoveUp &&
     prev.canMoveDown === next.canMoveDown &&
     prev.showMoveControls === next.showMoveControls &&
@@ -115,6 +120,8 @@ function areSortableTaskRowPropsEqual(
 
 const SortableTaskRow = memo(function SortableTaskRow({
   task,
+  subtaskDoneCount,
+  subtaskTotalCount,
   canMoveUp,
   canMoveDown,
   showMoveControls,
@@ -240,6 +247,21 @@ const SortableTaskRow = memo(function SortableTaskRow({
           className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
         >
           <span className="min-w-0 truncate">{task.title}</span>
+          {subtaskTotalCount > 0 ? (
+            <span
+              title={`${subtaskDoneCount} of ${subtaskTotalCount} subtasks completed`}
+              className={`hud-tabular inline-flex shrink-0 items-center gap-0.5 rounded-[4px] border px-1 py-[0.5px] font-mono text-[9.5px] leading-none ${
+                subtaskDoneCount === subtaskTotalCount
+                  ? 'border-[rgba(16,185,129,0.28)] bg-[rgba(16,185,129,0.10)] text-[#6ee7b7]'
+                  : 'border-[rgba(255,255,255,0.08)] bg-[rgba(255,255,255,0.04)] text-[var(--text-muted)]'
+              }`}
+            >
+              <ListChecks className="h-[9.5px] w-[9.5px]" aria-hidden="true" />
+              <span>
+                {subtaskDoneCount}/{subtaskTotalCount}
+              </span>
+            </span>
+          ) : null}
           {hasDescription ? (
             <span
               title="Has description — click to view details"
@@ -255,6 +277,21 @@ const SortableTaskRow = memo(function SortableTaskRow({
           className="flex min-w-0 flex-1 cursor-text items-center gap-1.5"
         >
           <span className="min-w-0 truncate">{task.title}</span>
+          {subtaskTotalCount > 0 ? (
+            <span
+              title={`${subtaskDoneCount} of ${subtaskTotalCount} subtasks completed`}
+              className={`hud-tabular inline-flex shrink-0 items-center gap-0.5 rounded-[4px] border px-1 py-[0.5px] font-mono text-[9.5px] leading-none ${
+                subtaskDoneCount === subtaskTotalCount
+                  ? 'border-[rgba(16,185,129,0.28)] bg-[rgba(16,185,129,0.10)] text-[#6ee7b7]'
+                  : 'border-[rgba(255,255,255,0.08)] bg-[rgba(255,255,255,0.04)] text-[var(--text-muted)]'
+              }`}
+            >
+              <ListChecks className="h-[9.5px] w-[9.5px]" aria-hidden="true" />
+              <span>
+                {subtaskDoneCount}/{subtaskTotalCount}
+              </span>
+            </span>
+          ) : null}
           {hasDescription ? (
             <span
               title="Has description — click to view details"
@@ -355,7 +392,32 @@ export const TaskQueue = memo(function TaskQueue({
   onOpenDetail,
   onReorder,
 }: TaskQueueProps) {
-  const openTasks = useMemo(() => tasks.filter((task) => !task.isDone), [tasks]);
+  const subtaskCountsByParentId = useMemo(() => {
+    const counts = new Map<string, { done: number; total: number }>();
+    for (const task of tasks) {
+      if (!task.parentTaskId) {
+        continue;
+      }
+      const existing = counts.get(task.parentTaskId);
+      if (existing) {
+        existing.total += 1;
+        if (task.isDone) {
+          existing.done += 1;
+        }
+      } else {
+        counts.set(task.parentTaskId, {
+          done: task.isDone ? 1 : 0,
+          total: 1,
+        });
+      }
+    }
+    return counts;
+  }, [tasks]);
+
+  const openTasks = useMemo(
+    () => tasks.filter((task) => !task.isDone && !task.parentTaskId),
+    [tasks],
+  );
   const queueTasks = useMemo(
     () => openTasks.filter((task) => task.id !== nextActionId),
     [openTasks, nextActionId],
@@ -465,21 +527,26 @@ export const TaskQueue = memo(function TaskQueue({
         >
           <SortableContext items={queueIds} strategy={verticalListSortingStrategy}>
             <div className="flex flex-col gap-[3px]">
-              {queueTasks.map((task, idx) => (
-                <SortableTaskRow
-                  key={task.id}
-                  task={task}
-                  canMoveUp={idx > 0}
-                  canMoveDown={idx < queueTasks.length - 1}
-                  showMoveControls={showMoveControls}
-                  onToggleDone={onToggleDone}
-                  onPinAsNext={onPinAsNext}
-                  onUpdateTitle={onUpdateTitle}
-                  onDelete={onDelete}
-                  onOpenDetail={onOpenDetail}
-                  onMoveByOffset={handleMoveByOffset}
-                />
-              ))}
+              {queueTasks.map((task, idx) => {
+                const subCount = subtaskCountsByParentId.get(task.id);
+                return (
+                  <SortableTaskRow
+                    key={task.id}
+                    task={task}
+                    subtaskDoneCount={subCount?.done ?? 0}
+                    subtaskTotalCount={subCount?.total ?? 0}
+                    canMoveUp={idx > 0}
+                    canMoveDown={idx < queueTasks.length - 1}
+                    showMoveControls={showMoveControls}
+                    onToggleDone={onToggleDone}
+                    onPinAsNext={onPinAsNext}
+                    onUpdateTitle={onUpdateTitle}
+                    onDelete={onDelete}
+                    onOpenDetail={onOpenDetail}
+                    onMoveByOffset={handleMoveByOffset}
+                  />
+                );
+              })}
             </div>
           </SortableContext>
         </DndContext>

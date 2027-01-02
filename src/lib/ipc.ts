@@ -1,5 +1,8 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
+  ActivityListInput,
+  ActivityLogDto,
+  ActivityLogInput,
   AppErrorCode,
   AppErrorDto,
   HudBootstrapDto,
@@ -11,6 +14,7 @@ import type {
   ProjectDetailDto,
   ProjectDetailUpdateDto,
   ProjectSetActiveInput,
+  ProjectSetWorkspacePathInput,
   ProjectSummaryDto,
   ProjectUpdateContextInput,
   ProjectUpdateInput,
@@ -21,12 +25,15 @@ import type {
   SyncPathInput,
   SyncReportDto,
   SyncSetObsidianVaultInput,
+  TaskBreakDownInput,
   TaskCreateInput,
+  TaskCreateSubtaskInput,
   TaskDeleteInput,
   TaskDto,
   TaskPinAsNextInput,
   TaskReorderInput,
   TaskToggleDoneInput,
+  TaskUndoAutoCompleteInput,
   TaskUpdateDetailsInput,
   TaskUpdateTitleInput,
   WindowPositionDto,
@@ -152,6 +159,15 @@ export function projectUpdateContext(
   });
 }
 
+export function projectSetWorkspacePath(
+  input: ProjectSetWorkspacePathInput,
+): Promise<ProjectSummaryDto> {
+  return invokeCommand<ProjectSummaryDto>('project_set_workspace_path', {
+    id: input.id,
+    workspacePath: input.workspacePath,
+  });
+}
+
 export function projectDelete(
   input: ProjectDeleteInput,
 ): Promise<ProjectDeleteResultDto> {
@@ -175,6 +191,24 @@ export function taskCreate(input: TaskCreateInput): Promise<TaskDto> {
     projectId: input.projectId,
     title: input.title,
     description: input.description,
+  });
+}
+
+export function taskCreateSubtask(
+  input: TaskCreateSubtaskInput,
+): Promise<TaskDto> {
+  return invokeCommand<TaskDto>('task_create_subtask', {
+    projectId: input.projectId,
+    parentTaskId: input.parentTaskId,
+    title: input.title,
+    description: input.description,
+  });
+}
+
+export function taskBreakDown(input: TaskBreakDownInput): Promise<TaskDto[]> {
+  return invokeCommand<TaskDto[]>('task_break_down', {
+    parentTaskId: input.parentTaskId,
+    subtasks: input.subtasks,
   });
 }
 
@@ -205,6 +239,16 @@ export function taskToggleDone(
   });
 }
 
+export function taskUndoAutoComplete(
+  input: TaskUndoAutoCompleteInput,
+): Promise<ProjectDetailUpdateDto> {
+  return invokeCommand<ProjectDetailUpdateDto>('task_undo_auto_complete', {
+    subtaskId: input.subtaskId,
+    autoCompletedParentId: input.autoCompletedParentId,
+    parentPreviousWasPinned: input.parentPreviousWasPinned,
+  });
+}
+
 export function taskPinAsNext(input: TaskPinAsNextInput): Promise<TaskDto[]> {
   return invokeCommand<TaskDto[]>('task_pin_as_next', {
     id: input.id,
@@ -221,6 +265,28 @@ export function taskReorder(input: TaskReorderInput): Promise<TaskDto[]> {
   return invokeCommand<TaskDto[]>('task_reorder', {
     projectId: input.projectId,
     orderedIds: input.orderedIds,
+  });
+}
+
+/* ---------------- Activity Logs ---------------- */
+
+export function activityList(
+  input: ActivityListInput,
+): Promise<ActivityLogDto[]> {
+  return invokeCommand<ActivityLogDto[]>('activity_list', {
+    projectId: input.projectId,
+    limit: input.limit,
+    eventType: input.eventType,
+  });
+}
+
+export function activityLog(input: ActivityLogInput): Promise<ActivityLogDto> {
+  return invokeCommand<ActivityLogDto>('activity_log', {
+    projectId: input.projectId,
+    summary: input.summary,
+    eventType: input.eventType,
+    source: input.source,
+    taskId: input.taskId,
   });
 }
 
@@ -361,15 +427,21 @@ export const ipc = {
   projectCreate,
   projectUpdate,
   projectUpdateContext,
+  projectSetWorkspacePath,
   projectDelete,
   projectSetActive,
   taskCreate,
+  taskCreateSubtask,
+  taskBreakDown,
   taskUpdateTitle,
   taskUpdateDetails,
   taskToggleDone,
+  taskUndoAutoComplete,
   taskPinAsNext,
   taskDelete,
   taskReorder,
+  activityList,
+  activityLog,
   settingsUpdateOpacity,
   settingsSetAutostart,
   settingsUpdateHotkeys,

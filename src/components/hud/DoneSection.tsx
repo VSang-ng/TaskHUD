@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileText,
+  ListChecks,
   RotateCcw,
   Trash2,
 } from 'lucide-react';
@@ -18,6 +19,8 @@ export interface DoneSectionProps {
 
 interface DoneTaskRowProps {
   task: TaskDto;
+  subtaskDoneCount: number;
+  subtaskTotalCount: number;
   onToggleDone: (taskId: string, isDone: boolean) => void;
   onDelete: (taskId: string) => void;
   onOpenDetail?: (taskId: string) => void;
@@ -35,6 +38,8 @@ function areDoneTaskRowPropsEqual(
 
   return (
     isSameTask &&
+    prev.subtaskDoneCount === next.subtaskDoneCount &&
+    prev.subtaskTotalCount === next.subtaskTotalCount &&
     prev.onToggleDone === next.onToggleDone &&
     prev.onDelete === next.onDelete &&
     prev.onOpenDetail === next.onOpenDetail
@@ -43,6 +48,8 @@ function areDoneTaskRowPropsEqual(
 
 const DoneTaskRow = memo(function DoneTaskRow({
   task,
+  subtaskDoneCount,
+  subtaskTotalCount,
   onToggleDone,
   onDelete,
   onOpenDetail,
@@ -82,6 +89,17 @@ const DoneTaskRow = memo(function DoneTaskRow({
           <span className="min-w-0 truncate line-through transition-colors group-hover:text-[var(--text-secondary)]">
             {task.title}
           </span>
+          {subtaskTotalCount > 0 ? (
+            <span
+              title={`${subtaskDoneCount} of ${subtaskTotalCount} subtasks completed`}
+              className="hud-tabular inline-flex shrink-0 items-center gap-0.5 rounded-[4px] border border-[rgba(255,255,255,0.06)] bg-[rgba(255,255,255,0.03)] px-1 py-[0.5px] font-mono text-[9px] leading-none text-[var(--text-muted)]"
+            >
+              <ListChecks className="h-[9px] w-[9px]" aria-hidden="true" />
+              <span>
+                {subtaskDoneCount}/{subtaskTotalCount}
+              </span>
+            </span>
+          ) : null}
           {hasDescription ? (
             <span
               title="Has description — click to view details"
@@ -135,7 +153,32 @@ export const DoneSection = memo(function DoneSection({
 }: DoneSectionProps) {
   const [isOpen, setIsOpen] = useState(false);
 
-  const doneTasks = useMemo(() => tasks.filter((task) => task.isDone), [tasks]);
+  const subtaskCountsByParentId = useMemo(() => {
+    const counts = new Map<string, { done: number; total: number }>();
+    for (const task of tasks) {
+      if (!task.parentTaskId) {
+        continue;
+      }
+      const existing = counts.get(task.parentTaskId);
+      if (existing) {
+        existing.total += 1;
+        if (task.isDone) {
+          existing.done += 1;
+        }
+      } else {
+        counts.set(task.parentTaskId, {
+          done: task.isDone ? 1 : 0,
+          total: 1,
+        });
+      }
+    }
+    return counts;
+  }, [tasks]);
+
+  const doneTasks = useMemo(
+    () => tasks.filter((task) => task.isDone && !task.parentTaskId),
+    [tasks],
+  );
 
   return (
     <section
@@ -169,15 +212,20 @@ export const DoneSection = memo(function DoneSection({
         <div className="overflow-hidden">
           {doneTasks.length > 0 ? (
             <div className="flex flex-col gap-[2px] px-[2px] pt-1">
-              {doneTasks.map((task) => (
-                <DoneTaskRow
-                  key={task.id}
-                  task={task}
-                  onToggleDone={onToggleDone}
-                  onDelete={onDelete}
-                  onOpenDetail={onOpenDetail}
-                />
-              ))}
+              {doneTasks.map((task) => {
+                const subCount = subtaskCountsByParentId.get(task.id);
+                return (
+                  <DoneTaskRow
+                    key={task.id}
+                    task={task}
+                    subtaskDoneCount={subCount?.done ?? 0}
+                    subtaskTotalCount={subCount?.total ?? 0}
+                    onToggleDone={onToggleDone}
+                    onDelete={onDelete}
+                    onOpenDetail={onOpenDetail}
+                  />
+                );
+              })}
             </div>
           ) : (
             <div className="px-[6px] pt-1 text-[11px] text-[var(--text-muted)]">

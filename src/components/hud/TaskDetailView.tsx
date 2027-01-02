@@ -3,17 +3,21 @@ import {
   Check,
   Copy,
   FileText,
+  ListChecks,
+  Plus,
   RotateCcw,
   Trash2,
   X,
   Zap,
 } from 'lucide-react';
 import {
+  type FormEvent,
   type KeyboardEvent,
   type ReactNode,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -34,6 +38,7 @@ export interface TaskDetailViewProps {
   project?: ProjectSummaryDto | null;
   isNextAction: boolean;
   ghostMode?: boolean;
+  subtasks?: TaskDto[];
   onBack: () => void;
   onUpdateDetails: (
     input: TaskUpdateDetailsInput,
@@ -41,6 +46,12 @@ export interface TaskDetailViewProps {
   onToggleDone: (taskId: string, isDone: boolean) => void;
   onPinAsNext: (taskId: string) => void;
   onDelete: (taskId: string) => void;
+  onCreateSubtask?: (
+    parentTaskId: string,
+    title: string,
+  ) => Promise<TaskDto | null> | void;
+  onToggleSubtaskDone?: (subtaskId: string, isDone: boolean) => void;
+  onDeleteSubtask?: (subtaskId: string) => void;
   undoToastSlot?: ReactNode;
 }
 
@@ -127,11 +138,15 @@ export function TaskDetailView({
   project = null,
   isNextAction,
   ghostMode = false,
+  subtasks = [],
   onBack,
   onUpdateDetails,
   onToggleDone,
   onPinAsNext,
   onDelete,
+  onCreateSubtask,
+  onToggleSubtaskDone,
+  onDeleteSubtask,
   undoToastSlot,
 }: TaskDetailViewProps) {
   const {
@@ -153,11 +168,35 @@ export function TaskDetailView({
 
   const [copied, setCopied] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [subtaskDraft, setSubtaskDraft] = useState('');
+  const [addingSubtask, setAddingSubtask] = useState(false);
 
   const titleTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const descTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const subtaskInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const deleteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const isRootTask = !task.parentTaskId;
+  const showSubtasksSection =
+    isRootTask && (subtasks.length > 0 || Boolean(onCreateSubtask));
+
+  const sortedSubtasks = useMemo(() => {
+    return [...subtasks].sort((a, b) => {
+      if (a.isDone !== b.isDone) {
+        return a.isDone ? 1 : -1;
+      }
+      if (a.sortOrder !== b.sortOrder) {
+        return a.sortOrder - b.sortOrder;
+      }
+      return a.createdAt - b.createdAt;
+    });
+  }, [subtasks]);
+
+  const completedSubtaskCount = useMemo(
+    () => subtasks.filter((item) => item.isDone).length,
+    [subtasks],
+  );
 
   const hasUndoToast = Boolean(undoToastSlot);
 
@@ -177,6 +216,8 @@ export function TaskDetailView({
   useEffect(() => {
     setCopied(false);
     setConfirmDelete(false);
+    setSubtaskDraft('');
+    setAddingSubtask(false);
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
@@ -235,6 +276,27 @@ export function TaskDetailView({
   const handlePinClick = () => {
     flush();
     onPinAsNext(task.id);
+  };
+
+  const handleSubtaskSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!onCreateSubtask || addingSubtask || !isRootTask) {
+      return;
+    }
+    const trimmed = subtaskDraft.trim().slice(0, HUD_LIMITS.TASK_TITLE_MAX);
+    if (!trimmed) {
+      return;
+    }
+    setAddingSubtask(true);
+    try {
+      const result = await onCreateSubtask(task.id, trimmed);
+      if (result !== null) {
+        setSubtaskDraft('');
+        subtaskInputRef.current?.focus();
+      }
+    } finally {
+      setAddingSubtask(false);
+    }
   };
 
   const handleDeleteArm = () => {
@@ -397,7 +459,7 @@ export function TaskDetailView({
                   )}
                 </IconButton>
 
-                {!task.isDone && !task.isPinnedNext ? (
+                {!task.isDone && !task.isPinnedNext && isRootTask ? (
                   <IconButton
                     size="sm"
                     variant="subtle"
@@ -560,6 +622,129 @@ export function TaskDetailView({
               </div>
             ) : null}
           </div>
+
+          {/* 1-Level Subtasks Section (root tasks only) */}
+          {showSubtasksSection ? (
+            <section
+              aria-label="Subtasks"
+              className="flex flex-col gap-1.5 border-t border-[rgba(255,255,255,0.06)] pt-2"
+            >
+              <div className="flex items-center justify-between px-[2px]">
+                <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-[0.07em] text-[var(--text-muted)]">
+                  <ListChecks className="h-[11px] w-[11px]" aria-hidden="true" />
+                  <span>Subtasks</span>
+                </span>
+                {subtasks.length > 0 ? (
+                  <span
+                    className={`hud-tabular rounded-[4px] border px-1.5 py-[0.5px] font-mono text-[9.5px] ${
+                      completedSubtaskCount === subtasks.length
+                        ? 'border-[rgba(16,185,129,0.28)] bg-[rgba(16,185,129,0.12)] text-[#6ee7b7]'
+                        : 'border-[rgba(255,255,255,0.08)] bg-[rgba(255,255,255,0.04)] text-[var(--text-muted)]'
+                    }`}
+                  >
+                    {completedSubtaskCount}/{subtasks.length}
+                  </span>
+                ) : null}
+              </div>
+
+              {sortedSubtasks.length > 0 ? (
+                <div className="flex flex-col gap-[3px]">
+                  {sortedSubtasks.map((sub) => (
+                    <div
+                      key={sub.id}
+                      className="group flex items-center gap-2 rounded-[5px] border border-transparent bg-[rgba(255,255,255,0.02)] px-2 py-[5px] transition-colors hover:border-[rgba(255,255,255,0.07)] hover:bg-[var(--surface-hover)]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          (onToggleSubtaskDone ?? onToggleDone)(
+                            sub.id,
+                            !sub.isDone,
+                          );
+                        }}
+                        title={
+                          sub.isDone
+                            ? 'Restore subtask'
+                            : 'Complete subtask'
+                        }
+                        aria-label={
+                          sub.isDone
+                            ? `Restore subtask: ${sub.title}`
+                            : `Complete subtask: ${sub.title}`
+                        }
+                        className={`inline-flex h-[14px] w-[14px] shrink-0 cursor-pointer items-center justify-center rounded-[3.5px] border-[1.5px] transition-colors ${
+                          sub.isDone
+                            ? 'border-[var(--emerald)] bg-[rgba(16,185,129,0.18)] text-[#6ee7b7]'
+                            : 'border-[#4d5766] bg-transparent hover:border-[var(--emerald)] hover:bg-[rgba(16,185,129,0.12)]'
+                        }`}
+                      >
+                        {sub.isDone ? (
+                          <Check
+                            className="h-[10px] w-[10px]"
+                            strokeWidth={2.6}
+                            aria-hidden="true"
+                          />
+                        ) : null}
+                      </button>
+
+                      <span
+                        className={`min-w-0 flex-1 break-words text-[11.5px] leading-[1.35] ${
+                          sub.isDone
+                            ? 'text-[var(--text-muted)] line-through'
+                            : 'text-[#d6dde6]'
+                        }`}
+                      >
+                        {sub.title}
+                      </span>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          (onDeleteSubtask ?? onDelete)(sub.id);
+                        }}
+                        title="Delete subtask"
+                        aria-label={`Delete subtask: ${sub.title}`}
+                        className="inline-flex h-[18px] w-[18px] shrink-0 cursor-pointer items-center justify-center rounded-[4px] text-[var(--text-muted)] opacity-0 transition-opacity hover:bg-[rgba(252,165,165,0.12)] hover:text-[var(--danger)] group-hover:opacity-100 focus-visible:opacity-100"
+                      >
+                        <Trash2 className="h-[10.5px] w-[10.5px]" aria-hidden="true" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+
+              {onCreateSubtask ? (
+                <form
+                  onSubmit={(e) => {
+                    void handleSubtaskSubmit(e);
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    ref={subtaskInputRef}
+                    type="text"
+                    value={subtaskDraft}
+                    maxLength={HUD_LIMITS.TASK_TITLE_MAX}
+                    onChange={(e) => setSubtaskDraft(e.target.value)}
+                    placeholder="Add a subtask..."
+                    aria-label="Add subtask"
+                    disabled={addingSubtask}
+                    className="min-w-0 flex-1 rounded-[5px] border border-[rgba(255,255,255,0.08)] bg-[var(--surface-context)] px-2 py-1 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--amber-border)] focus:outline-none disabled:opacity-60"
+                  />
+                  <button
+                    type="submit"
+                    disabled={addingSubtask || !subtaskDraft.trim()}
+                    aria-label="Create subtask"
+                    title="Add subtask"
+                    className="inline-flex h-[26px] shrink-0 cursor-pointer items-center gap-1 rounded-[5px] border border-[var(--amber-border)] bg-[var(--amber-dim)] px-2 font-mono text-[10px] font-semibold text-[var(--amber-light)] transition-colors hover:bg-[rgba(245,158,11,0.24)] disabled:cursor-not-allowed disabled:opacity-45"
+                  >
+                    <Plus className="h-3 w-3" strokeWidth={2.3} aria-hidden="true" />
+                    <span>Add</span>
+                  </button>
+                </form>
+              ) : null}
+            </section>
+          ) : null}
         </div>
 
         {/* Footer */}
