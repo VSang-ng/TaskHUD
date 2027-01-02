@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde_json::json;
-use taskhud_core::db::{projects_repo, settings_repo, tasks_repo};
+use taskhud_core::db::{activity_repo, projects_repo, settings_repo, tasks_repo};
 use taskhud_core::error::AppError;
 use taskhud_core::models::dto::{ProjectDetailDto, ProjectSummaryDto, SyncReportDto, TaskDto};
 use taskhud_core::rusqlite::Connection;
@@ -124,6 +125,10 @@ pub fn run_with_conn(conn: &mut Connection, args: &[String]) -> Result<String, A
         "ctx" => cmd_ctx(conn, rest, literal_start, parsed.json),
         "list" | "ls" => cmd_list(conn, rest, parsed.json),
         "pin" => cmd_pin(conn, rest, parsed.json),
+        "bind" => cmd_bind(conn, rest, literal_start, parsed.json),
+        "sub" => cmd_sub(conn, rest, literal_start, parsed.json),
+        "log" => cmd_log(conn, rest, literal_start, parsed.json),
+        "setup-agent" => cmd_setup_agent(rest, parsed.json),
         "export" => cmd_export(conn, rest, parsed.json),
         "import" => cmd_import(conn, rest, parsed.json),
         other => Err(AppError::ValidationError(format!(
@@ -149,8 +154,16 @@ fn help_text() -> String {
         "  switch [name_or_id]          List projects or switch the active project".to_string(),
         "  ctx [note... | --clear]      Show, update, or clear the active project's Context Note"
             .to_string(),
-        "  list                         List open tasks in the active project".to_string(),
-        "  pin <task_id_prefix|index>   Pin an open task (by 1-based index or 4+ char ID prefix) as Next Action"
+        "  list [--subtasks] [--done] [--cwd] List tasks in the active or cwd-bound project".to_string(),
+        "  pin <task_id_prefix|index>   Pin an open root task (by 1-based index or 4+ char ID prefix) as Next Action"
+            .to_string(),
+        "  bind [path | --clear | --show] Bind, inspect, or clear workspace_path on the active project"
+            .to_string(),
+        "  sub <parent_id> <title...>   Create a 1-level subtask (or `hud sub list <parent_id>`)"
+            .to_string(),
+        "  log [summary...] [--limit N] Show or append activity_logs for the target project"
+            .to_string(),
+        "  setup-agent <claude|codex|antigravity> Print MCP setup snippet & workflow for AI IDEs"
             .to_string(),
         "  export json <file_path>      Export full database snapshot to a JSON file".to_string(),
         "  import json <file_path>      Import a JSON backup snapshot file into the database"
@@ -307,7 +320,8 @@ fn cmd_done(conn: &mut Connection, rest: &[&str], json_mode: bool) -> Result<Str
         })?
     };
 
-    let update = tasks_repo::toggle_task_done(conn, &target_task.id, true, false)?;
+    let update =
+        tasks_repo::toggle_task_done_with_source(conn, &target_task.id, true, false, Some("cli"))?;
     let completed_task = update
         .tasks
         .iter()
@@ -320,16 +334,31 @@ fn cmd_done(conn: &mut Connection, rest: &[&str], json_mode: bool) -> Result<Str
             "completedTask": completed_task,
             "project": update.project,
             "previousWasPinned": update.previous_was_pinned,
+            "autoCompletedParentId": update.auto_completed_parent_id,
+            "parentPreviousWasPinned": update.parent_previous_was_pinned,
         });
         return format_json_result(serde_json::to_string_pretty(&payload));
     }
 
-    let mut lines = Vec::with_capacity(3);
+    let mut lines = Vec::with_capacity(4);
     lines.push(format!(
         "Done:  {} [{}]",
         completed_task.title,
         short_id(&completed_task.id)
     ));
+    if let Some(ref parent_id) = update.auto_completed_parent_id {
+        let parent_title = update
+            .tasks
+            .iter()
+            .find(|t| t.id == *parent_id)
+            .map(|t| t.title.as_str())
+            .unwrap_or("parent");
+        lines.push(format!(
+            "Auto-completed parent: {} [{}]",
+            parent_title,
+            short_id(parent_id)
+        ));
+    }
 
     match &update.project.next_action {
         Some(next) => {
@@ -653,25 +682,81 @@ fn cmd_ctx(
     ))
 }
 
+fn resolve_project_for_cwd(conn: &Connection) -> Result<ProjectSummaryDto, AppError> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| AppError::DbError(format!("Failed to read current working directory: {e}")))?;
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    projects_repo::find_project_by_workspace_path(conn, &cwd_str)?.ok_or_else(|| {
+        AppError::NotFound(format!(
+            "No project is bound to current directory '{cwd_str}'. Run `hud bind` to bind the active project."
+        ))
+    })
+}
+
 fn cmd_list(conn: &Connection, rest: &[&str], json_mode: bool) -> Result<String, AppError> {
-    if !rest.is_empty() {
-        return Err(AppError::ValidationError(
-            "Unexpected arguments for `list`. Usage: hud list [--json]".to_string(),
-        ));
+    let mut show_subtasks = false;
+    let mut include_done = false;
+    let mut use_cwd = false;
+
+    for &arg in rest {
+        match arg {
+            "--subtasks" | "-s" => show_subtasks = true,
+            "--done" => include_done = true,
+            "--cwd" => use_cwd = true,
+            other => {
+                return Err(AppError::ValidationError(format!(
+                    "Unexpected argument '{other}' for `list`. Usage: hud list [--subtasks] [--done] [--cwd] [--json]"
+                )));
+            }
+        }
     }
 
-    let project = resolve_active_project(conn)?;
+    let project = if use_cwd {
+        resolve_project_for_cwd(conn)?
+    } else {
+        resolve_active_project(conn)?
+    };
     let tasks = tasks_repo::list_tasks_for_project(conn, &project.id)?;
 
     if json_mode {
-        let detail = ProjectDetailDto { project, tasks };
+        let filtered_tasks: Vec<TaskDto> = if include_done {
+            tasks
+        } else {
+            tasks.into_iter().filter(|t| !t.is_done).collect()
+        };
+        let detail = ProjectDetailDto {
+            project,
+            tasks: filtered_tasks,
+        };
         return format_json_result(serde_json::to_string_pretty(&detail));
     }
 
-    let open_tasks: Vec<&TaskDto> = tasks.iter().filter(|t| !t.is_done).collect();
+    let mut children_by_parent: HashMap<&str, Vec<&TaskDto>> = HashMap::new();
+    for task in &tasks {
+        if let Some(pid) = task.parent_task_id.as_deref() {
+            children_by_parent.entry(pid).or_default().push(task);
+        }
+    }
+    for children in children_by_parent.values_mut() {
+        children.sort_by(|a, b| {
+            a.is_done
+                .cmp(&b.is_done)
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+        });
+    }
+
+    let open_roots: Vec<&TaskDto> = tasks
+        .iter()
+        .filter(|t| !t.is_done && t.parent_task_id.is_none())
+        .collect();
+    let done_roots: Vec<&TaskDto> = tasks
+        .iter()
+        .filter(|t| t.is_done && t.parent_task_id.is_none())
+        .collect();
     let next_id = project.next_action.as_ref().map(|t| t.id.as_str());
 
-    let mut lines = Vec::with_capacity(open_tasks.len() + 2);
+    let mut lines = Vec::with_capacity(open_roots.len() + 4);
     lines.push(format!(
         "{} [{}] ({} open, {} done)",
         project.name,
@@ -680,10 +765,10 @@ fn cmd_list(conn: &Connection, rest: &[&str], json_mode: bool) -> Result<String,
         project.done_task_count
     ));
 
-    if open_tasks.is_empty() {
+    if open_roots.is_empty() {
         lines.push("  (no open tasks)".to_string());
     } else {
-        for (idx, task) in open_tasks.iter().enumerate() {
+        for (idx, task) in open_roots.iter().enumerate() {
             let num = idx + 1;
             if next_id == Some(task.id.as_str()) {
                 lines.push(format!(
@@ -699,10 +784,512 @@ fn cmd_list(conn: &Connection, rest: &[&str], json_mode: bool) -> Result<String,
                     short_id(&task.id)
                 ));
             }
+            if show_subtasks {
+                if let Some(subs) = children_by_parent.get(task.id.as_str()) {
+                    for sub in subs {
+                        if sub.is_done && !include_done {
+                            continue;
+                        }
+                        let mark = if sub.is_done { "x" } else { " " };
+                        lines.push(format!(
+                            "       - [{mark}] {} [{}]",
+                            sub.title,
+                            short_id(&sub.id)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    if include_done && !done_roots.is_empty() {
+        lines.push("Done:".to_string());
+        for task in &done_roots {
+            lines.push(format!("  - [x] {} [{}]", task.title, short_id(&task.id)));
+            if show_subtasks {
+                if let Some(subs) = children_by_parent.get(task.id.as_str()) {
+                    for sub in subs {
+                        let mark = if sub.is_done { "x" } else { " " };
+                        lines.push(format!(
+                            "      - [{mark}] {} [{}]",
+                            sub.title,
+                            short_id(&sub.id)
+                        ));
+                    }
+                }
+            }
         }
     }
 
     Ok(lines.join("\n"))
+}
+
+fn cmd_bind(
+    conn: &mut Connection,
+    rest: &[&str],
+    literal_start: usize,
+    json_mode: bool,
+) -> Result<String, AppError> {
+    let mut clear = false;
+    let mut show_only = false;
+    let mut project_query: Option<&str> = None;
+    let mut path_parts: Vec<&str> = Vec::new();
+    let mut idx = 0;
+
+    while idx < rest.len() {
+        let token = rest[idx];
+        if idx < literal_start {
+            match token {
+                "--clear" => {
+                    clear = true;
+                    idx += 1;
+                    continue;
+                }
+                "--show" => {
+                    show_only = true;
+                    idx += 1;
+                    continue;
+                }
+                "--project" | "-p" => {
+                    let Some(&val) = rest.get(idx + 1) else {
+                        return Err(AppError::ValidationError(
+                            "Missing value for `--project`. Usage: hud bind [path | --clear | --show] [--project <name_or_id>] [--json]".to_string(),
+                        ));
+                    };
+                    project_query = Some(val);
+                    idx += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        path_parts.push(token);
+        idx += 1;
+    }
+
+    if clear && show_only {
+        return Err(AppError::ValidationError(
+            "Cannot combine `--clear` and `--show`.".to_string(),
+        ));
+    }
+    if (clear || show_only) && !path_parts.is_empty() {
+        return Err(AppError::ValidationError(
+            "Unexpected path argument with `--clear` or `--show`.".to_string(),
+        ));
+    }
+
+    let project = match project_query {
+        Some(q) => {
+            let projects = projects_repo::list_project_summaries(conn)?;
+            resolve_project_by_query(&projects, q)?.clone()
+        }
+        None => resolve_active_project(conn)?,
+    };
+
+    if show_only {
+        if json_mode {
+            return format_json_result(serde_json::to_string_pretty(&project));
+        }
+        return match project.workspace_path.as_deref() {
+            Some(ws) => Ok(format!("Bound ({}): {ws}", project.name)),
+            None => Ok(format!("Bound ({}): (none)", project.name)),
+        };
+    }
+
+    if clear {
+        let updated = projects_repo::set_project_workspace_path(conn, &project.id, None)?;
+        if json_mode {
+            return format_json_result(serde_json::to_string_pretty(&updated));
+        }
+        return Ok(format!("Unbound workspace from '{}'", updated.name));
+    }
+
+    let target_path = if path_parts.is_empty() {
+        std::env::current_dir()
+            .map_err(|e| AppError::DbError(format!("Failed to read current directory: {e}")))?
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        path_parts.join(" ")
+    };
+
+    let updated = projects_repo::set_project_workspace_path(conn, &project.id, Some(&target_path))?;
+    if json_mode {
+        return format_json_result(serde_json::to_string_pretty(&updated));
+    }
+    Ok(format!(
+        "Bound '{}' -> {}",
+        updated.name,
+        updated.workspace_path.as_deref().unwrap_or("")
+    ))
+}
+
+fn resolve_root_task_by_id(
+    all_tasks: &[TaskDto],
+    query: &str,
+    project_name: &str,
+) -> Result<TaskDto, AppError> {
+    let query_lower = query.to_ascii_lowercase();
+    let roots: Vec<&TaskDto> = all_tasks
+        .iter()
+        .filter(|t| t.parent_task_id.is_none())
+        .collect();
+
+    if let Some(exact) = roots.iter().find(|t| t.id.eq_ignore_ascii_case(query)) {
+        return Ok((*exact).clone());
+    }
+    if query.chars().count() < MIN_ID_PREFIX_LEN {
+        return Err(AppError::ValidationError(format!(
+            "Parent task ID prefix '{query}' is too short; provide at least {MIN_ID_PREFIX_LEN} characters."
+        )));
+    }
+    let matches: Vec<&TaskDto> = roots
+        .iter()
+        .copied()
+        .filter(|t| t.id.to_ascii_lowercase().starts_with(&query_lower))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        n if n > 1 => Err(AppError::ValidationError(format!(
+            "Ambiguous parent task ID prefix '{query}' matches {n} root tasks in project '{project_name}'"
+        ))),
+        _ => {
+            if all_tasks.iter().any(|t| {
+                t.parent_task_id.is_some()
+                    && (t.id.eq_ignore_ascii_case(query)
+                        || t.id.to_ascii_lowercase().starts_with(&query_lower))
+            }) {
+                Err(AppError::ValidationError(
+                    "Maximum 1-level subtask depth exceeded: target task is already a subtask"
+                        .to_string(),
+                ))
+            } else {
+                Err(AppError::NotFound(format!(
+                    "No root task matching ID '{query}' in project '{project_name}'"
+                )))
+            }
+        }
+    }
+}
+
+fn cmd_sub(
+    conn: &mut Connection,
+    rest: &[&str],
+    literal_start: usize,
+    json_mode: bool,
+) -> Result<String, AppError> {
+    let mut use_cwd = false;
+    let mut description: Option<&str> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut idx = 0;
+
+    while idx < rest.len() {
+        let token = rest[idx];
+        if idx < literal_start {
+            if token == "--cwd" {
+                use_cwd = true;
+                idx += 1;
+                continue;
+            }
+            if token == "--desc" || token == "-d" {
+                let Some(&val) = rest.get(idx + 1) else {
+                    return Err(AppError::ValidationError(
+                        "Missing value for `--desc`. Usage: hud sub <parent_id> <title...> [--desc <text>] [--cwd] [--json]".to_string(),
+                    ));
+                };
+                description = Some(val);
+                idx += 2;
+                continue;
+            }
+            if let Some(val) = token
+                .strip_prefix("--desc=")
+                .or_else(|| token.strip_prefix("-d="))
+            {
+                description = Some(val);
+                idx += 1;
+                continue;
+            }
+        }
+        positional.push(token);
+        idx += 1;
+    }
+
+    if positional.is_empty() {
+        return Err(AppError::ValidationError(
+            "Usage: hud sub <parent_id_prefix> <title...> [--desc <text>] [--cwd] [--json] | hud sub list <parent_id_prefix> [--cwd] [--json]".to_string(),
+        ));
+    }
+
+    let project = if use_cwd {
+        resolve_project_for_cwd(conn)?
+    } else {
+        resolve_active_project(conn)?
+    };
+    let all_tasks = tasks_repo::list_tasks_for_project(conn, &project.id)?;
+
+    if positional[0] == "list" || positional[0] == "ls" {
+        if positional.len() != 2 {
+            return Err(AppError::ValidationError(
+                "Usage: hud sub list <parent_id_prefix> [--cwd] [--json]".to_string(),
+            ));
+        }
+        let parent = resolve_root_task_by_id(&all_tasks, positional[1], &project.name)?;
+        let subs = tasks_repo::list_subtasks_for_parent(conn, &parent.id)?;
+        if json_mode {
+            return format_json_result(serde_json::to_string_pretty(&json!({
+                "parentTask": parent,
+                "subtasks": subs,
+            })));
+        }
+        let mut lines = vec![format!("{} [{}]", parent.title, short_id(&parent.id))];
+        if subs.is_empty() {
+            lines.push("  (no subtasks)".to_string());
+        } else {
+            for sub in &subs {
+                let mark = if sub.is_done { "x" } else { " " };
+                lines.push(format!(
+                    "  - [{mark}] {} [{}]",
+                    sub.title,
+                    short_id(&sub.id)
+                ));
+            }
+        }
+        return Ok(lines.join("\n"));
+    }
+
+    if positional.len() < 2 {
+        return Err(AppError::ValidationError(
+            "Subtask title cannot be empty. Usage: hud sub <parent_id_prefix> <title...> [--desc <text>] [--cwd] [--json]".to_string(),
+        ));
+    }
+
+    let parent = resolve_root_task_by_id(&all_tasks, positional[0], &project.name)?;
+    let title = positional[1..].join(" ");
+    let created = tasks_repo::create_task_with_parent_options(
+        conn,
+        &project.id,
+        &title,
+        description,
+        false,
+        Some(&parent.id),
+    )?;
+
+    if json_mode {
+        return format_json_result(serde_json::to_string_pretty(&created));
+    }
+    Ok(format!(
+        "Added subtask: {} [{}] (parent: {} [{}])",
+        created.title,
+        short_id(&created.id),
+        parent.title,
+        short_id(&parent.id)
+    ))
+}
+
+fn cmd_log(
+    conn: &mut Connection,
+    rest: &[&str],
+    literal_start: usize,
+    json_mode: bool,
+) -> Result<String, AppError> {
+    let mut use_cwd = false;
+    let mut event_type: Option<&str> = None;
+    let mut source: Option<&str> = None;
+    let mut task_query: Option<&str> = None;
+    let mut limit: usize = 20;
+    let mut summary_parts: Vec<&str> = Vec::new();
+    let mut idx = 0;
+
+    while idx < rest.len() {
+        let token = rest[idx];
+        if idx < literal_start {
+            match token {
+                "--cwd" => {
+                    use_cwd = true;
+                    idx += 1;
+                    continue;
+                }
+                "--type" | "-t" => {
+                    let Some(&val) = rest.get(idx + 1) else {
+                        return Err(AppError::ValidationError(
+                            "Missing value for `--type`.".to_string(),
+                        ));
+                    };
+                    event_type = Some(val);
+                    idx += 2;
+                    continue;
+                }
+                "--source" => {
+                    let Some(&val) = rest.get(idx + 1) else {
+                        return Err(AppError::ValidationError(
+                            "Missing value for `--source`.".to_string(),
+                        ));
+                    };
+                    source = Some(val);
+                    idx += 2;
+                    continue;
+                }
+                "--task" => {
+                    let Some(&val) = rest.get(idx + 1) else {
+                        return Err(AppError::ValidationError(
+                            "Missing value for `--task`.".to_string(),
+                        ));
+                    };
+                    task_query = Some(val);
+                    idx += 2;
+                    continue;
+                }
+                "--limit" | "-n" => {
+                    let Some(&val) = rest.get(idx + 1) else {
+                        return Err(AppError::ValidationError(
+                            "Missing value for `--limit`.".to_string(),
+                        ));
+                    };
+                    limit = val.parse::<usize>().map_err(|_| {
+                        AppError::ValidationError(format!(
+                            "Invalid `--limit` value '{val}'; expected positive integer"
+                        ))
+                    })?;
+                    idx += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        summary_parts.push(token);
+        idx += 1;
+    }
+
+    let project = if use_cwd {
+        resolve_project_for_cwd(conn)?
+    } else {
+        resolve_active_project(conn)?
+    };
+
+    if summary_parts.is_empty() {
+        let logs = activity_repo::list_activity_logs(conn, &project.id, limit, event_type)?;
+        let markdown = activity_repo::format_activity_markdown(&project.name, &logs);
+        if json_mode {
+            return format_json_result(serde_json::to_string_pretty(&json!({
+                "project": project,
+                "logs": logs,
+                "markdown": markdown,
+            })));
+        }
+        return Ok(markdown.trim_end().to_string());
+    }
+
+    let resolved_task_id = if let Some(tq) = task_query {
+        let all_tasks = tasks_repo::list_tasks_for_project(conn, &project.id)?;
+        let tq_lower = tq.to_ascii_lowercase();
+        let matched: Vec<&TaskDto> = all_tasks
+            .iter()
+            .filter(|t| {
+                t.id.eq_ignore_ascii_case(tq)
+                    || (tq.chars().count() >= MIN_ID_PREFIX_LEN
+                        && t.id.to_ascii_lowercase().starts_with(&tq_lower))
+            })
+            .collect();
+        match matched.len() {
+            1 => Some(matched[0].id.clone()),
+            0 => {
+                return Err(AppError::NotFound(format!(
+                    "No task matching ID '{tq}' in project '{}'",
+                    project.name
+                )));
+            }
+            n => {
+                return Err(AppError::ValidationError(format!(
+                    "Ambiguous task ID prefix '{tq}' matches {n} tasks"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+
+    let summary = summary_parts.join(" ");
+    let entry = activity_repo::log_activity(
+        conn,
+        &project.id,
+        resolved_task_id.as_deref(),
+        event_type.unwrap_or("note"),
+        source.unwrap_or("cli"),
+        &summary,
+    )?;
+
+    if json_mode {
+        return format_json_result(serde_json::to_string_pretty(&entry));
+    }
+    Ok(format!(
+        "Logged [{}] ({}) in {}: {}",
+        entry.event_type, entry.source, project.name, entry.summary
+    ))
+}
+
+fn cmd_setup_agent(rest: &[&str], json_mode: bool) -> Result<String, AppError> {
+    if rest.len() != 1 {
+        return Err(AppError::ValidationError(
+            "Usage: hud setup-agent <claude|codex|antigravity> [--json]".to_string(),
+        ));
+    }
+
+    let target = rest[0].trim().to_ascii_lowercase();
+    let (agent_name, config_path, snippet) = match target.as_str() {
+        "claude" => (
+            "Claude Code",
+            "~/.claude.json (or project .mcp.json)",
+            r#"{
+  "mcpServers": {
+    "taskhud": {
+      "command": "taskhud-mcp",
+      "args": []
+    }
+  }
+}"#,
+        ),
+        "codex" => (
+            "OpenAI Codex CLI",
+            "~/.codex/config.toml",
+            r#"[mcp_servers.taskhud]
+command = "taskhud-mcp"
+args = []"#,
+        ),
+        "antigravity" => (
+            "Google Antigravity",
+            "~/.gemini/antigravity/mcp_config.json",
+            r#"{
+  "mcpServers": {
+    "taskhud": {
+      "command": "taskhud-mcp",
+      "args": []
+    }
+  }
+}"#,
+        ),
+        other => {
+            return Err(AppError::ValidationError(format!(
+                "Unsupported agent '{other}'. Expected one of: claude, codex, antigravity."
+            )));
+        }
+    };
+
+    let workflow = "1. Call get_project_tasks(workspace_path) -> ensure_project/bind_project_workspace if unbound.\n2. Read contextNote, nextAction, openTasks (with subtasks), and recentLogs.\n3. Track work with break_down_task, add_task, update_task, complete_task.\n4. Checkpoint with log_activity and update_context before stopping.";
+
+    if json_mode {
+        return format_json_result(serde_json::to_string_pretty(&json!({
+            "agent": target,
+            "displayName": agent_name,
+            "configPath": config_path,
+            "mcpCommand": "taskhud-mcp",
+            "configSnippet": snippet,
+            "workflow": workflow,
+        })));
+    }
+
+    Ok(format!(
+        "TaskHUD MCP Setup — {agent_name}\nConfig file: {config_path}\n\n{snippet}\n\nRecommended 4-step workflow:\n{workflow}"
+    ))
 }
 
 fn cmd_pin(conn: &mut Connection, rest: &[&str], json_mode: bool) -> Result<String, AppError> {

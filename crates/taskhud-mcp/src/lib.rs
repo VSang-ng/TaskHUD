@@ -88,6 +88,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     conn: &mut Connection,
 ) -> io::Result<()> {
     let mut frame_buf = Vec::new();
+    let mut session = protocol::SessionContext::default();
 
     loop {
         match read_capped_frame(&mut reader, &mut frame_buf, MAX_FRAME_BYTES)? {
@@ -102,7 +103,9 @@ pub fn serve_stdio<R: BufRead, W: Write>(
             }
             FrameRead::Line => match std::str::from_utf8(&frame_buf) {
                 Ok(line) => {
-                    if let Some(response) = protocol::handle_message(line, conn) {
+                    if let Some(response) =
+                        protocol::handle_message_with_session(line, conn, &mut session)
+                    {
                         write_response(&mut writer, &response)?;
                     }
                 }
@@ -181,17 +184,21 @@ mod tests {
             responses[0]["result"]["serverInfo"]["version"],
             env!("CARGO_PKG_VERSION")
         );
+        assert!(responses[0]["result"]["instructions"]
+            .as_str()
+            .expect("initialize instructions")
+            .contains("get_project_tasks"));
 
         // 2. ping
         assert_eq!(responses[1]["id"], 2);
         assert_eq!(responses[1]["result"], json!({}));
 
-        // 3. tools/list
+        // 3. tools/list (all 12 v1.6 tools)
         assert_eq!(responses[2]["id"], 3);
         let tools = responses[2]["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 12);
 
         let names: Vec<&str> = tools
             .iter()
@@ -205,7 +212,13 @@ mod tests {
                 "complete_task",
                 "add_task",
                 "update_task",
-                "update_context"
+                "update_context",
+                "ensure_project",
+                "get_project_tasks",
+                "bind_project_workspace",
+                "break_down_task",
+                "log_activity",
+                "get_project_log"
             ]
         );
         for tool in tools {
@@ -882,5 +895,158 @@ mod tests {
             .expect("t1 exists");
         assert_eq!(t1_reloaded.title, "Alpha task");
         assert!(!t1_reloaded.is_done);
+    }
+
+    #[test]
+    fn mcp_v1_6_session_context_workspace_safety_subtasks_and_activity_logs() {
+        let mut conn = open_in_memory_database().expect("open in-memory db");
+        projects_repo::seed_quickstart_if_empty(&mut conn).expect("seed quickstart");
+
+        // 1. Unbound workspace_path is safely rejected on read tools without mutating DB.
+        let unbound_res = run_frames(
+            &mut conn,
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.0"}}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_project_tasks","arguments":{"workspace_path":"D:\\Projects\\UnboundRepo"}}}"#,
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{"workspace_path":"D:\\Projects\\UnboundRepo"}}}"#,
+            ],
+        );
+        assert_eq!(unbound_res[1]["result"]["isError"], true);
+        assert_eq!(unbound_res[2]["result"]["isError"], true);
+        // Verify Quickstart project was NOT mutated.
+        let all_projs = projects_repo::list_project_summaries(&conn).expect("list");
+        assert_eq!(all_projs.len(), 1);
+        assert_eq!(all_projs[0].workspace_path, None);
+
+        // 2. Full 4-step workflow inside one session (`clientInfo.name = "antigravity"`).
+        let workflow_res = run_frames(
+            &mut conn,
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"antigravity","version":"1.0"}}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ensure_project","arguments":{"workspace_path":"D:\\Projects\\TaskHUD","name":"TaskHUD"}}}"#,
+                // Second ensure_project is idempotent (created: false) even from nested subdir!
+                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ensure_project","arguments":{"workspace_path":"D:\\Projects\\TaskHUD\\crates\\taskhud-mcp"}}}"#,
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"add_task","arguments":{"workspace_path":"D:\\Projects\\TaskHUD","title":"Ship v1.6","pin_as_next":true}}}"#,
+            ],
+        );
+        let ensured1 = parse_tool_payload(&workflow_res[1]);
+        assert_eq!(ensured1["created"], true);
+        let proj_id = ensured1["project"]["id"].as_str().unwrap().to_string();
+        let ensured2 = parse_tool_payload(&workflow_res[2]);
+        assert_eq!(ensured2["created"], false);
+        assert_eq!(ensured2["project"]["id"], proj_id);
+
+        let added_parent = parse_tool_payload(&workflow_res[3]);
+        let parent_id = added_parent["task"]["id"].as_str().unwrap().to_string();
+
+        // 3. break_down_task + get_project_tasks + complete subtasks -> auto-complete parent + log_activity + get_project_log.
+        let breakdown_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "break_down_task",
+                "arguments": {
+                    "task_id": parent_id,
+                    "workspace_path": "D:\\Projects\\TaskHUD",
+                    "subtasks": [
+                        { "title": "Sub 1", "description": "Step one" },
+                        { "title": "Sub 2" }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let get_tasks_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "get_project_tasks",
+                "arguments": {
+                    "workspace_path": "D:\\Projects\\TaskHUD\\crates",
+                    "include_done": true,
+                    "include_logs": true
+                }
+            }
+        })
+        .to_string();
+        let step2_res = run_frames(
+            &mut conn,
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"antigravity"}}}"#,
+                &breakdown_frame,
+                &get_tasks_frame,
+            ],
+        );
+        let bd = parse_tool_payload(&step2_res[1]);
+        let sub1_id = bd["subtasks"][0]["id"].as_str().unwrap().to_string();
+        let sub2_id = bd["subtasks"][1]["id"].as_str().unwrap().to_string();
+
+        let gpt = parse_tool_payload(&step2_res[2]);
+        assert_eq!(gpt["projectSource"], "workspace");
+        assert_eq!(gpt["openTasks"].as_array().unwrap().len(), 1);
+        assert_eq!(gpt["openTasks"][0]["subtasks"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            gpt["openTasks"][0]["subtasks"][0]["description"],
+            "Step one"
+        );
+        assert!(gpt["recentLogs"].as_array().unwrap().len() >= 2);
+
+        // Complete both subtasks -> second auto-completes pinned parent with source = "antigravity".
+        let done_sub1 = json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "complete_task", "arguments": { "task_id": sub1_id, "workspace_path": "D:\\Projects\\TaskHUD" } }
+        }).to_string();
+        let done_sub2 = json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": { "name": "complete_task", "arguments": { "task_id": sub2_id, "workspace_path": "D:\\Projects\\TaskHUD" } }
+        }).to_string();
+        let log_frame = json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "log_activity", "arguments": { "workspace_path": "D:\\Projects\\TaskHUD", "summary": "Completed v1.6 verification" } }
+        }).to_string();
+        let get_log_frame = json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "get_project_log", "arguments": { "workspace_path": "D:\\Projects\\TaskHUD", "limit": 10 } }
+        }).to_string();
+        let unbind_frame = json!({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": { "name": "bind_project_workspace", "arguments": { "project_id": proj_id, "workspace_path": null } }
+        }).to_string();
+
+        let step3_res = run_frames(
+            &mut conn,
+            &[
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","clientInfo":{"name":"antigravity"}}}"#,
+                &done_sub1,
+                &done_sub2,
+                &log_frame,
+                &get_log_frame,
+                &unbind_frame,
+            ],
+        );
+        let c1 = parse_tool_payload(&step3_res[1]);
+        assert!(c1["autoCompletedParentId"].is_null());
+        let c2 = parse_tool_payload(&step3_res[2]);
+        assert_eq!(c2["autoCompletedParentId"], parent_id);
+        assert_eq!(c2["parentPreviousWasPinned"], true);
+
+        let logged = parse_tool_payload(&step3_res[3]);
+        assert_eq!(logged["entry"]["source"], "antigravity");
+
+        let proj_log = parse_tool_payload(&step3_res[4]);
+        assert!(proj_log["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Completed v1.6 verification"));
+        assert!(proj_log["logs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["eventType"] == "parent_auto_completed" && l["source"] == "antigravity"));
+
+        let unbound = parse_tool_payload(&step3_res[5]);
+        assert!(unbound["project"]["workspacePath"].is_null());
     }
 }

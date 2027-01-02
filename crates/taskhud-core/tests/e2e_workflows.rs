@@ -861,3 +861,112 @@ fn at06_and_duplicate_id_guard_through_live_mirror_restart_e2e() {
         mirror.stop();
     }
 }
+
+#[test]
+fn real_v3_to_v4_live_migration_and_obsidian_subtasks_preserve_workspace_e2e() {
+    let dir = TempDirGuard::new("v3_to_v4_live");
+    let data_dir = dir.path().join("data");
+    let vault_dir = dir.path().join("vault");
+    fs::create_dir_all(&data_dir).expect("create data_dir");
+    let db_path = data_dir.join(DB_FILENAME);
+
+    // 1. Seed a genuine v3 database on disk.
+    {
+        let conn = Connection::open(&db_path).expect("open v3 db");
+        configure_connection(&conn).expect("configure");
+        conn.execute_batch(EXACT_V1_SCHEMA_SQL).expect("v1");
+        conn.execute_batch(
+            "ALTER TABLE tasks ADD COLUMN description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 4000);
+             CREATE TABLE IF NOT EXISTS obsidian_sync_state (
+                 vault_dir TEXT NOT NULL, project_id TEXT NOT NULL, file_name TEXT NOT NULL,
+                 last_file_hash TEXT NOT NULL, last_db_hash TEXT NOT NULL,
+                 last_task_ids TEXT NOT NULL DEFAULT '[]', synced_at INTEGER NOT NULL,
+                 PRIMARY KEY (vault_dir, project_id)
+             );
+             PRAGMA user_version = 3;",
+        )
+        .expect("v2+v3");
+        let now = 1_700_000_000_000i64;
+        conn.execute(
+            "INSERT INTO projects (id, name, color, status, context_note, sort_order, created_at, updated_at)
+             VALUES ('p-v3-e2e', 'TaskHUD Live', '#F59E0B', 'active', 'ready', 0, ?1, ?1)",
+            [now],
+        )
+        .expect("insert v3 project");
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at)
+             VALUES ('t-v3-root', 'p-v3-e2e', 'Upgrade backend', 'Schema v4', 0, 1, 100, ?1, ?1)",
+            [now],
+        )
+        .expect("insert v3 task");
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES ('has_seeded', 'true', ?1), ('active_project_id', 'p-v3-e2e', ?1)",
+            [now],
+        )
+        .expect("settings");
+    }
+
+    // 2. Live startup migrates v3 -> v4 and creates `taskhud.db.bak.3`.
+    let mut conn = init_database(&data_dir).expect("init_database v3->v4");
+    assert!(data_dir.join("taskhud.db.bak.3").is_file());
+    let ver: i32 = conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .expect("ver");
+    assert_eq!(ver, 4);
+
+    // 3. Bind workspace, break down root task, and sync via live ObsidianMirror.
+    projects_repo::set_project_workspace_path(&mut conn, "p-v3-e2e", Some(r"D:\Projects\TaskHUD"))
+        .expect("bind workspace");
+    let subs = tasks_repo::break_down_task(
+        &mut conn,
+        "t-v3-root",
+        &[
+            tasks_repo::SubtaskInput {
+                title: "Subtask 1".to_string(),
+                description: Some("Detail A".to_string()),
+            },
+            tasks_repo::SubtaskInput {
+                title: "Subtask 2".to_string(),
+                description: None,
+            },
+        ],
+        Some("e2e"),
+    )
+    .expect("break down");
+    assert_eq!(subs.len(), 2);
+
+    let file_path = vault_dir.join(project_filename("TaskHUD Live", "p-v3-e2e"));
+    {
+        let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("start");
+        let md = fs::read_to_string(&file_path).expect("read md");
+        assert!(!md.contains("workspace_path"));
+        assert!(!md.contains("task_broken_down"));
+        assert!(md.contains("  - [ ] Subtask 1"));
+        assert!(md.contains("    > Detail A"));
+        assert_eq!(mirror.sync_now().expect("no-op sync"), 0);
+        mirror.stop();
+    }
+
+    // External edit in Obsidian checking off Subtask 1 must import cleanly and preserve workspace_path.
+    let edited = fs::read_to_string(&file_path)
+        .expect("read")
+        .replace("  - [ ] Subtask 1", "  - [x] Subtask 1");
+    fs::write(&file_path, edited.as_bytes()).expect("write external edit");
+
+    {
+        let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone()).expect("restart");
+        assert_eq!(mirror.sync_now().expect("post-edit sync"), 0);
+        mirror.stop();
+    }
+
+    let proj_after = projects_repo::get_project_summary(&conn, "p-v3-e2e").expect("proj after");
+    assert_eq!(
+        proj_after.workspace_path.as_deref(),
+        Some(r"D:\Projects\TaskHUD")
+    );
+    let sub1_after = tasks_repo::get_task_by_id(&conn, &subs[0].id)
+        .expect("get sub1")
+        .expect("sub1 exists");
+    assert!(sub1_after.is_done);
+    assert_eq!(sub1_after.parent_task_id.as_deref(), Some("t-v3-root"));
+}

@@ -344,3 +344,101 @@ fn cli_binary_flag_parsing_double_dash_min_prefix_and_structured_exit_codes_e2e(
     let missing_task_out = run_hud(data_dir.path(), &["done", "deadbeef"]);
     assert_eq!(missing_task_out.status.code(), Some(3));
 }
+
+#[test]
+fn cli_binary_v1_6_bind_sub_list_subtasks_log_and_setup_agent_e2e() {
+    let data_dir = TempDirGuard::new("v16_cli_e2e");
+    let repo_dir = TempDirGuard::new("v16_fake_repo");
+
+    // Seed DB & bind repo_dir to active project.
+    assert_success_stdout(&run_hud(data_dir.path(), &["next"]), "seed db");
+    let bind_out = assert_success_stdout(
+        &run_hud(
+            data_dir.path(),
+            &["bind", &repo_dir.path().to_string_lossy()],
+        ),
+        "hud bind <path>",
+    );
+    assert!(bind_out.contains("Bound 'TaskHUD Quickstart'"));
+
+    let show_out = assert_success_stdout(
+        &run_hud(data_dir.path(), &["bind", "--show"]),
+        "hud bind --show",
+    );
+    assert!(show_out.contains("Bound (TaskHUD Quickstart):"));
+
+    // Add a root task and create a 1-level subtask under it.
+    let added_json = assert_success_stdout(
+        &run_hud(data_dir.path(), &["add", "Epic v1.6", "--json"]),
+        "add root",
+    );
+    let added: Value = serde_json::from_str(&added_json).expect("parse added");
+    let parent_id = added["id"].as_str().unwrap().to_string();
+    let parent_prefix: String = parent_id.chars().take(6).collect();
+
+    let sub_json = assert_success_stdout(
+        &run_hud(
+            data_dir.path(),
+            &["sub", &parent_prefix, "Subtask alpha", "--json"],
+        ),
+        "hud sub create",
+    );
+    let sub: Value = serde_json::from_str(&sub_json).expect("parse sub");
+    let sub_id = sub["id"].as_str().unwrap().to_string();
+    assert_eq!(sub["parentTaskId"], parent_id);
+
+    // `hud list --subtasks --cwd` run inside repo_dir resolves the bound project and prints subtasks.
+    let list_cwd_output = Command::new(env!("CARGO_BIN_EXE_hud"))
+        .env("TASKHUD_DATA_DIR", data_dir.path())
+        .current_dir(repo_dir.path())
+        .args(["list", "--subtasks", "--cwd"])
+        .output()
+        .expect("run hud list --subtasks --cwd");
+    let list_cwd_stdout = assert_success_stdout(&list_cwd_output, "hud list --subtasks --cwd");
+    assert!(list_cwd_stdout.contains("Epic v1.6"));
+    assert!(list_cwd_stdout.contains("- [ ] Subtask alpha"));
+
+    // Completing the sole subtask auto-completes parent `Epic v1.6`.
+    let sub_prefix: String = sub_id.chars().take(6).collect();
+    let done_json = assert_success_stdout(
+        &run_hud(data_dir.path(), &["done", &sub_prefix, "--json"]),
+        "hud done subtask",
+    );
+    let done_val: Value = serde_json::from_str(&done_json).expect("parse done");
+    assert_eq!(done_val["autoCompletedParentId"], parent_id);
+
+    // `hud list --subtasks --done` shows the completed root and subtask.
+    let list_done = assert_success_stdout(
+        &run_hud(data_dir.path(), &["list", "--subtasks", "--done"]),
+        "hud list --subtasks --done",
+    );
+    assert!(list_done.contains("Done:"));
+    assert!(list_done.contains("- [x] Epic v1.6"));
+    assert!(list_done.contains("- [x] Subtask alpha"));
+
+    // `hud log` appends and reads back activity logs.
+    let log_add = assert_success_stdout(
+        &run_hud(data_dir.path(), &["log", "Finished", "CLI", "tests"]),
+        "hud log append",
+    );
+    assert!(log_add.contains("Finished CLI tests"));
+
+    let log_list = assert_success_stdout(&run_hud(data_dir.path(), &["log"]), "hud log list");
+    assert!(log_list.contains("Finished CLI tests"));
+    assert!(log_list.contains("parent_auto_completed"));
+
+    // `hud setup-agent <claude|codex|antigravity>` works for all 3 targets.
+    for agent in ["claude", "codex", "antigravity"] {
+        let out = assert_success_stdout(
+            &run_hud(data_dir.path(), &["setup-agent", agent, "--json"]),
+            "hud setup-agent",
+        );
+        let parsed: Value = serde_json::from_str(&out).expect("parse setup-agent json");
+        assert_eq!(parsed["agent"], agent);
+        assert_eq!(parsed["mcpCommand"], "taskhud-mcp");
+    }
+
+    // Invalid agent target returns exit code 2.
+    let bad_agent = run_hud(data_dir.path(), &["setup-agent", "unknown-ide"]);
+    assert_eq!(bad_agent.status.code(), Some(2));
+}

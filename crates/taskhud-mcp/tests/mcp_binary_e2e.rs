@@ -173,7 +173,7 @@ fn mcp_binary_full_lifecycle_and_all_six_tools_e2e() {
     assert_eq!(ping_res["id"], 2);
     assert_eq!(ping_res["result"], json!({}));
 
-    // 4. tools/list -> asserts all 6 tools in exact schema contract.
+    // 4. tools/list -> asserts all 12 v1.6 tools in exact schema contract.
     let list_tools_res = mcp.request(&json!({
         "jsonrpc": "2.0",
         "id": 3,
@@ -194,7 +194,13 @@ fn mcp_binary_full_lifecycle_and_all_six_tools_e2e() {
             "complete_task",
             "add_task",
             "update_task",
-            "update_context"
+            "update_context",
+            "ensure_project",
+            "get_project_tasks",
+            "bind_project_workspace",
+            "break_down_task",
+            "log_activity",
+            "get_project_log"
         ]
     );
 
@@ -539,6 +545,100 @@ fn mcp_binary_hardening_framing_strict_args_protocol_and_project_scoping_e2e() {
     let added = parse_tool_payload(&add_ok_res);
     assert_eq!(added["projectSource"], "active");
     assert_eq!(added["targetProjectId"], added["project"]["id"]);
+
+    mcp.finish_expect_clean_exit();
+}
+
+#[test]
+fn mcp_binary_v1_6_workspace_subtasks_and_activity_e2e() {
+    let data_dir = TempDirGuard::new("v16_workflow");
+    let mut mcp = LiveMcpSession::spawn(data_dir.path());
+
+    let init = mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "clientInfo": { "name": "codex-cli", "version": "1.0" }
+        }
+    }));
+    assert!(init["result"]["instructions"]
+        .as_str()
+        .expect("instructions")
+        .contains("4-step"));
+
+    let ensured = parse_tool_payload(&mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "ensure_project",
+            "arguments": { "workspace_path": "D:\\Projects\\DemoRepo" }
+        }
+    })));
+    assert_eq!(ensured["created"], true);
+    assert_eq!(ensured["project"]["name"], "DemoRepo");
+
+    let added = parse_tool_payload(&mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "add_task",
+            "arguments": {
+                "workspace_path": "D:\\Projects\\DemoRepo",
+                "title": "Build API",
+                "pin_as_next": true
+            }
+        }
+    })));
+    let parent_id = added["task"]["id"].as_str().unwrap().to_string();
+
+    let bd = parse_tool_payload(&mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "break_down_task",
+            "arguments": {
+                "task_id": parent_id,
+                "workspace_path": "D:\\Projects\\DemoRepo",
+                "subtasks": [{ "title": "Single step" }]
+            }
+        }
+    })));
+    let sub_id = bd["subtasks"][0]["id"].as_str().unwrap().to_string();
+
+    let done = parse_tool_payload(&mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "complete_task",
+            "arguments": {
+                "task_id": sub_id,
+                "workspace_path": "D:\\Projects\\DemoRepo"
+            }
+        }
+    })));
+    assert_eq!(done["autoCompletedParentId"], parent_id);
+    assert_eq!(done["parentPreviousWasPinned"], true);
+
+    let log_res = parse_tool_payload(&mcp.request(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "get_project_log",
+            "arguments": { "workspace_path": "D:\\Projects\\DemoRepo" }
+        }
+    })));
+    assert!(log_res["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l["eventType"] == "parent_auto_completed" && l["source"] == "codex-cli"));
 
     mcp.finish_expect_clean_exit();
 }

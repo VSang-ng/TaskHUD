@@ -5,12 +5,51 @@ use serde_json::{json, Value};
 use taskhud_core::rusqlite::Connection;
 
 use crate::tools::{self, ToolDispatchError};
+use taskhud_core::models::dto::ACTIVITY_SOURCE_MAX_CHARS;
 
 pub const JSONRPC_VERSION: &str = "2.0";
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
 pub const SERVER_NAME: &str = "taskhud-mcp";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub const INITIALIZE_INSTRUCTIONS: &str = "\
+TaskHUD MCP 4-step workflow for AI coding agents:
+1. Resolve/bind the current workspace: call `get_project_tasks` with `workspace_path` first; if unbound, call `ensure_project` or `bind_project_workspace` (never guess an unrelated active project).
+2. Read context: inspect `contextNote`, `nextAction`, open tasks with subtasks/descriptions, and `recentLogs` (`get_project_log`).
+3. Execute & track work: use `break_down_task` for 1-level subtasks, `add_task`, `update_task`, and `complete_task` (finishing the last open subtask auto-completes its parent).
+4. Record checkpoints: call `log_activity` and `update_context` with file:line breadcrumbs before handing off.";
+
+/// Per-session state persisted across a stdio MCP connection.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionContext {
+    pub client_name: Option<String>,
+}
+
+impl SessionContext {
+    /// Returns the attributed activity `source` for this session (`clientInfo.name` or `"mcp"`).
+    pub fn activity_source(&self) -> &str {
+        self.client_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("mcp")
+    }
+
+    pub fn capture_client_info(&mut self, params: Option<&Value>) {
+        if let Some(raw_name) = params
+            .and_then(|p| p.get("clientInfo"))
+            .and_then(|ci| ci.get("name"))
+            .and_then(Value::as_str)
+        {
+            let trimmed = raw_name.trim();
+            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
+                let capped: String = trimmed.chars().take(ACTIVITY_SOURCE_MAX_CHARS).collect();
+                self.client_name = Some(capped);
+            }
+        }
+    }
+}
 
 pub const ERR_PARSE_ERROR: i64 = -32700;
 pub const ERR_INVALID_REQUEST: i64 = -32600;
@@ -109,10 +148,20 @@ struct CallToolParams {
     arguments: Option<Value>,
 }
 
-/// Parses a single newline-delimited JSON-RPC frame and dispatches it.
+/// Parses a single newline-delimited JSON-RPC frame and dispatches it using a fresh default session.
 ///
 /// Returns `None` for empty lines and JSON-RPC notifications (such as `notifications/initialized`).
 pub fn handle_message(line: &str, conn: &mut Connection) -> Option<JsonRpcResponse> {
+    let mut session = SessionContext::default();
+    handle_message_with_session(line, conn, &mut session)
+}
+
+/// Parses a single newline-delimited JSON-RPC frame and dispatches it with persistent [`SessionContext`].
+pub fn handle_message_with_session(
+    line: &str,
+    conn: &mut Connection,
+    session: &mut SessionContext,
+) -> Option<JsonRpcResponse> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return None;
@@ -140,11 +189,21 @@ pub fn handle_message(line: &str, conn: &mut Connection) -> Option<JsonRpcRespon
         }
     };
 
-    handle_request(request, conn)
+    handle_request_with_session(request, conn, session)
 }
 
 /// Dispatches a parsed JSON-RPC 2.0 request to MCP lifecycle and tool handlers.
 pub fn handle_request(request: JsonRpcRequest, conn: &mut Connection) -> Option<JsonRpcResponse> {
+    let mut session = SessionContext::default();
+    handle_request_with_session(request, conn, &mut session)
+}
+
+/// Dispatches a parsed JSON-RPC 2.0 request with persistent [`SessionContext`].
+pub fn handle_request_with_session(
+    request: JsonRpcRequest,
+    conn: &mut Connection,
+    session: &mut SessionContext,
+) -> Option<JsonRpcResponse> {
     if request.jsonrpc != JSONRPC_VERSION {
         let err_id = match request.id {
             Some(id) if is_valid_request_id(&id) => id,
@@ -174,6 +233,7 @@ pub fn handle_request(request: JsonRpcRequest, conn: &mut Connection) -> Option<
 
     match request.method.as_str() {
         "initialize" => {
+            session.capture_client_info(request.params.as_ref());
             let negotiated_version = negotiate_protocol_version(request.params.as_ref());
             Some(JsonRpcResponse::ok(
                 id,
@@ -185,7 +245,8 @@ pub fn handle_request(request: JsonRpcRequest, conn: &mut Connection) -> Option<
                     "serverInfo": {
                         "name": SERVER_NAME,
                         "version": SERVER_VERSION
-                    }
+                    },
+                    "instructions": INITIALIZE_INSTRUCTIONS
                 }),
             ))
         }
@@ -196,7 +257,7 @@ pub fn handle_request(request: JsonRpcRequest, conn: &mut Connection) -> Option<
                 "tools": tools::list_tools()
             }),
         )),
-        "tools/call" => Some(handle_tools_call(id, request.params, conn)),
+        "tools/call" => Some(handle_tools_call(id, request.params, conn, session)),
         other => Some(JsonRpcResponse::error(
             id,
             ERR_METHOD_NOT_FOUND,
@@ -205,7 +266,12 @@ pub fn handle_request(request: JsonRpcRequest, conn: &mut Connection) -> Option<
     }
 }
 
-fn handle_tools_call(id: Value, params: Option<Value>, conn: &mut Connection) -> JsonRpcResponse {
+fn handle_tools_call(
+    id: Value,
+    params: Option<Value>,
+    conn: &mut Connection,
+    session: &SessionContext,
+) -> JsonRpcResponse {
     let Some(raw_params) = params else {
         return JsonRpcResponse::error(
             id,
@@ -237,7 +303,7 @@ fn handle_tools_call(id: Value, params: Option<Value>, conn: &mut Connection) ->
         }
     };
 
-    match tools::call_tool(conn, &call_params.name, arguments) {
+    match tools::call_tool_with_session(conn, &call_params.name, arguments, session) {
         Ok(result) => match serde_json::to_value(result) {
             Ok(val) => JsonRpcResponse::ok(id, val),
             Err(err) => JsonRpcResponse::error(

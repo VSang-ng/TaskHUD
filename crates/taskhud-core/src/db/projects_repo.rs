@@ -1,3 +1,6 @@
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use uuid::Uuid;
 
@@ -7,6 +10,7 @@ use crate::db::tasks_repo;
 use crate::error::{AppError, AppResult};
 use crate::models::dto::{
     ProjectDeleteResultDto, ProjectDetailDto, ProjectStatus, ProjectSummaryDto,
+    WORKSPACE_PATH_MAX_CHARS,
 };
 
 const MAX_PROJECT_NAME_CHARS: usize = 80;
@@ -58,6 +62,195 @@ pub fn validate_context_note(context_note: &str) -> AppResult<&str> {
         )));
     }
     Ok(context_note)
+}
+
+fn looks_like_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.starts_with(r"\\")
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        out
+    }
+}
+
+/// Validates and normalizes a project `workspace_path` (trimmed, non-blank, no control chars,
+/// `<= 1024` chars pre- and post-normalization; strips Windows `\\?\`/`UNC\` prefixes and
+/// trailing separators while preserving clean readable casing).
+pub fn validate_and_normalize_workspace_path(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::ValidationError(
+            "Workspace path cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > WORKSPACE_PATH_MAX_CHARS {
+        return Err(AppError::ValidationError(format!(
+            "Workspace path cannot exceed {WORKSPACE_PATH_MAX_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(AppError::ValidationError(
+            "Workspace path cannot contain control characters".to_string(),
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    let resolved = if path.exists() {
+        fs::canonicalize(path).unwrap_or_else(|_| normalize_lexical_path(path))
+    } else {
+        normalize_lexical_path(path)
+    };
+
+    let raw_resolved = resolved.to_string_lossy();
+    let is_win = cfg!(target_os = "windows") || looks_like_windows_path(&raw_resolved);
+
+    let normalized = if is_win {
+        let stripped = raw_resolved.strip_prefix(r"\\?\").unwrap_or(&raw_resolved);
+        let unc_fixed = if let Some(unc_rest) = stripped.strip_prefix(r"UNC\") {
+            format!(r"\\{unc_rest}")
+        } else {
+            stripped.to_string()
+        };
+        let sep_fixed = unc_fixed.replace('/', "\\");
+        let bytes = sep_fixed.as_bytes();
+        // Keep `X:\` drive root intact; strip trailing `\` on deeper paths.
+        if bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+            sep_fixed
+        } else {
+            let trimmed_end = sep_fixed.trim_end_matches('\\');
+            if trimmed_end.len() == 2 && trimmed_end.as_bytes()[1] == b':' {
+                format!("{trimmed_end}\\")
+            } else if trimmed_end.is_empty() {
+                sep_fixed
+            } else {
+                trimmed_end.to_string()
+            }
+        }
+    } else {
+        let sep_fixed = raw_resolved.into_owned();
+        if sep_fixed.len() > 1 {
+            sep_fixed.trim_end_matches('/').to_string()
+        } else {
+            sep_fixed
+        }
+    };
+
+    if normalized.trim().is_empty() {
+        return Err(AppError::ValidationError(
+            "Workspace path cannot be empty".to_string(),
+        ));
+    }
+    if normalized.chars().count() > WORKSPACE_PATH_MAX_CHARS {
+        return Err(AppError::ValidationError(format!(
+            "Workspace path cannot exceed {WORKSPACE_PATH_MAX_CHARS} characters"
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Produces a deterministic comparison key for workspace matching (case-insensitive on Windows
+/// or Windows drive/UNC paths; exact case on POSIX paths).
+pub fn workspace_match_key(normalized_path: &str) -> String {
+    let is_win = cfg!(target_os = "windows") || looks_like_windows_path(normalized_path);
+    if is_win {
+        let stripped = normalized_path
+            .strip_prefix(r"\\?\")
+            .unwrap_or(normalized_path);
+        let unc_fixed = if let Some(unc_rest) = stripped.strip_prefix(r"UNC\") {
+            format!(r"\\{unc_rest}")
+        } else {
+            stripped.to_string()
+        };
+        let sep_fixed = unc_fixed.replace('/', "\\");
+        let bytes = sep_fixed.as_bytes();
+        let trimmed = if bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+            sep_fixed.as_str()
+        } else {
+            sep_fixed.trim_end_matches('\\')
+        };
+        if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            format!("{}\\", trimmed.to_lowercase())
+        } else {
+            trimmed.to_lowercase()
+        }
+    } else if normalized_path.len() > 1 {
+        normalized_path.trim_end_matches('/').to_string()
+    } else {
+        normalized_path.to_string()
+    }
+}
+
+/// Builds component-safe match keys from exact path up to filesystem root (closest first).
+fn workspace_ancestor_keys(normalized_path: &str) -> Vec<String> {
+    let is_win = cfg!(target_os = "windows") || looks_like_windows_path(normalized_path);
+    let mut keys = Vec::new();
+    let mut current = workspace_match_key(normalized_path);
+    if current.is_empty() {
+        return keys;
+    }
+    keys.push(current.clone());
+
+    if is_win {
+        loop {
+            // Stop at drive root (`c:\`) or UNC root (`\\server\share`).
+            let bytes = current.as_bytes();
+            if bytes.len() == 3 && bytes[1] == b':' && bytes[2] == b'\\' {
+                break;
+            }
+            if let Some(unc_body) = current.strip_prefix(r"\\") {
+                if !unc_body.contains('\\') || unc_body.matches('\\').count() == 1 {
+                    break;
+                }
+            }
+            let Some(slash_idx) = current.rfind('\\') else {
+                break;
+            };
+            let parent = if slash_idx == 2 && bytes.len() >= 3 && bytes[1] == b':' {
+                current[..=slash_idx].to_string()
+            } else if slash_idx == 0 {
+                break;
+            } else {
+                current[..slash_idx].to_string()
+            };
+            if parent == current || parent.is_empty() {
+                break;
+            }
+            keys.push(parent.clone());
+            current = parent;
+        }
+    } else {
+        let mut p = PathBuf::from(&current);
+        while let Some(parent) = p.parent() {
+            let parent_str = parent.to_string_lossy().to_string();
+            if parent_str.is_empty() || parent_str == current {
+                break;
+            }
+            keys.push(parent_str.clone());
+            current = parent_str;
+            p = parent.to_path_buf();
+        }
+    }
+
+    keys
 }
 
 /// Seeds the `TaskHUD Quickstart` project and 2 starter tasks inside a single transaction
@@ -139,6 +332,7 @@ pub fn list_project_summaries(conn: &Connection) -> AppResult<Vec<ProjectSummary
              p.color,
              p.status,
              p.context_note,
+             p.workspace_path,
              p.sort_order,
              p.updated_at,
              COALESCE(SUM(CASE WHEN t.is_done = 0 THEN 1 ELSE 0 END), 0) AS open_task_count,
@@ -163,10 +357,11 @@ pub fn list_project_summaries(conn: &Connection) -> AppResult<Vec<ProjectSummary
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)?,
+            row.get::<_, Option<String>>(5)?,
             row.get::<_, i64>(6)?,
             row.get::<_, i64>(7)?,
             row.get::<_, i64>(8)?,
+            row.get::<_, i64>(9)?,
         ))
     })?;
 
@@ -183,6 +378,7 @@ pub fn list_project_summaries(conn: &Connection) -> AppResult<Vec<ProjectSummary
         color,
         status_str,
         context_note,
+        workspace_path,
         sort_order,
         updated_at,
         open_task_count,
@@ -198,6 +394,7 @@ pub fn list_project_summaries(conn: &Connection) -> AppResult<Vec<ProjectSummary
             color,
             status,
             context_note,
+            workspace_path,
             sort_order,
             open_task_count,
             done_task_count,
@@ -218,6 +415,7 @@ pub fn get_project_summary(conn: &Connection, id: &str) -> AppResult<ProjectSumm
                  p.color,
                  p.status,
                  p.context_note,
+                 p.workspace_path,
                  p.sort_order,
                  p.updated_at,
                  COALESCE(SUM(CASE WHEN t.is_done = 0 THEN 1 ELSE 0 END), 0) AS open_task_count,
@@ -234,10 +432,11 @@ pub fn get_project_summary(conn: &Connection, id: &str) -> AppResult<ProjectSumm
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<String>>(5)?,
                     row.get::<_, i64>(6)?,
                     row.get::<_, i64>(7)?,
                     row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
                 ))
             },
         )
@@ -249,6 +448,7 @@ pub fn get_project_summary(conn: &Connection, id: &str) -> AppResult<ProjectSumm
         color,
         status_str,
         context_note,
+        workspace_path,
         sort_order,
         updated_at,
         open_task_count,
@@ -267,6 +467,7 @@ pub fn get_project_summary(conn: &Connection, id: &str) -> AppResult<ProjectSumm
         color,
         status,
         context_note,
+        workspace_path,
         sort_order,
         open_task_count,
         done_task_count,
@@ -280,12 +481,47 @@ pub fn create_project(
     name: &str,
     color: &str,
 ) -> AppResult<ProjectSummaryDto> {
+    create_project_with_workspace(conn, name, color, None)
+}
+
+pub fn create_project_with_workspace(
+    conn: &mut Connection,
+    name: &str,
+    color: &str,
+    workspace_path: Option<&str>,
+) -> AppResult<ProjectSummaryDto> {
     let valid_name = validate_project_name(name)?;
     let valid_color = validate_project_color(color)?;
+    let normalized_workspace = match workspace_path {
+        Some(raw) => Some(validate_and_normalize_workspace_path(raw)?),
+        None => None,
+    };
     let id = Uuid::new_v4().to_string();
     let now = now_ms();
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    if let Some(ref ws) = normalized_workspace {
+        let target_key = workspace_match_key(ws);
+        let mut stmt = tx.prepare(
+            "SELECT id, name, workspace_path FROM projects WHERE workspace_path IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (other_id, other_name, other_ws) = row?;
+            if workspace_match_key(&other_ws) == target_key {
+                return Err(AppError::ValidationError(format!(
+                    "Workspace path '{ws}' is already bound to project '{other_name}' ({other_id})"
+                )));
+            }
+        }
+    }
 
     let next_sort_order: i64 = tx.query_row(
         "SELECT COALESCE(MAX(sort_order), -100) + 100 FROM projects",
@@ -294,9 +530,16 @@ pub fn create_project(
     )?;
 
     tx.execute(
-        "INSERT INTO projects (id, name, color, status, context_note, sort_order, created_at, updated_at)
-         VALUES (?1, ?2, ?3, 'active', '', ?4, ?5, ?5)",
-        params![id, valid_name, valid_color, next_sort_order, now],
+        "INSERT INTO projects (id, name, color, status, context_note, workspace_path, sort_order, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'active', '', ?4, ?5, ?6, ?6)",
+        params![
+            id,
+            valid_name,
+            valid_color,
+            normalized_workspace,
+            next_sort_order,
+            now
+        ],
     )?;
 
     // Seed active_project_id automatically if none is currently set or the stored one no longer exists.
@@ -478,6 +721,121 @@ pub fn set_active_project(conn: &mut Connection, id: &str) -> AppResult<ProjectD
     Ok(ProjectDetailDto { project, tasks })
 }
 
+/// Explicitly binds (or clears with `None`) a project's `workspace_path` inside an `IMMEDIATE`
+/// transaction, rejecting duplicate exact bindings across different projects.
+pub fn set_project_workspace_path(
+    conn: &mut Connection,
+    project_id: &str,
+    workspace_path: Option<&str>,
+) -> AppResult<ProjectSummaryDto> {
+    let normalized = match workspace_path {
+        Some(raw) => Some(validate_and_normalize_workspace_path(raw)?),
+        None => None,
+    };
+    let now = now_ms();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let exists = tx
+        .query_row(
+            "SELECT 1 FROM projects WHERE id = ?1",
+            params![project_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some();
+    if !exists {
+        return Err(AppError::NotFound(format!(
+            "Project '{project_id}' not found"
+        )));
+    }
+
+    if let Some(ref ws) = normalized {
+        let target_key = workspace_match_key(ws);
+        let mut stmt = tx.prepare(
+            "SELECT id, name, workspace_path
+             FROM projects
+             WHERE workspace_path IS NOT NULL AND id != ?1",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (other_id, other_name, other_ws) = row?;
+            if workspace_match_key(&other_ws) == target_key {
+                return Err(AppError::ValidationError(format!(
+                    "Workspace path '{ws}' is already bound to project '{other_name}' ({other_id})"
+                )));
+            }
+        }
+    }
+
+    tx.execute(
+        "UPDATE projects SET workspace_path = ?1, updated_at = ?2 WHERE id = ?3",
+        params![normalized, now, project_id],
+    )?;
+
+    tx.commit()?;
+    get_project_summary(conn, project_id)
+}
+
+/// Pure read-only lookup for a bound project matching `workspace_path`.
+///
+/// Matches Windows case-insensitively with exact path first, then longest component-safe
+/// ancestor directory (never matching sibling prefixes like `D:\Projects\Task` vs
+/// `D:\Projects\TaskHUD`). Never mutates SQLite.
+pub fn find_project_by_workspace_path(
+    conn: &Connection,
+    workspace_path: &str,
+) -> AppResult<Option<ProjectSummaryDto>> {
+    let normalized = validate_and_normalize_workspace_path(workspace_path)?;
+    let ancestors = workspace_ancestor_keys(&normalized);
+    if ancestors.is_empty() {
+        return Ok(None);
+    }
+
+    let mut stmt = conn.prepare(
+        "SELECT id, workspace_path, status, sort_order, created_at
+         FROM projects
+         WHERE workspace_path IS NOT NULL
+         ORDER BY
+             CASE status
+                 WHEN 'active' THEN 0
+                 WHEN 'paused' THEN 1
+                 ELSE 2
+             END ASC,
+             sort_order ASC,
+             created_at ASC",
+    )?;
+
+    let bound_rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+
+    let mut bound_entries: Vec<(String, String)> = Vec::new();
+    for row in bound_rows {
+        let (id, ws) = row?;
+        bound_entries.push((id, workspace_match_key(&ws)));
+    }
+    drop(stmt);
+
+    // Walk from exact match (depth 0) up to broadest ancestor; first hit is most specific.
+    // `bound_entries` is already ordered by status tier -> sort_order -> created_at.
+    for candidate_key in &ancestors {
+        if let Some((matched_id, _)) = bound_entries
+            .iter()
+            .find(|(_, bound_key)| bound_key == candidate_key)
+        {
+            return get_project_summary(conn, matched_id).map(Some);
+        }
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -608,5 +966,58 @@ mod tests {
             "active_project_id must remain unchanged after failed set_active_project"
         );
         assert_ne!(p1.id, p2.id);
+    }
+
+    #[test]
+    fn workspace_path_binding_and_case_insensitive_ancestor_lookup() {
+        let mut conn = open_test_db();
+        let root_proj = create_project(&mut conn, "Root Workspace", "#F59E0B").expect("root");
+        let sub_proj = create_project(&mut conn, "TaskHUD", "#38BDF8").expect("sub");
+
+        let bound_root = set_project_workspace_path(&mut conn, &root_proj.id, Some("D:/Projects/"))
+            .expect("bind root");
+        assert_eq!(bound_root.workspace_path.as_deref(), Some(r"D:\Projects"));
+
+        let bound_sub =
+            set_project_workspace_path(&mut conn, &sub_proj.id, Some(r"D:\Projects\TaskHUD\"))
+                .expect("bind sub");
+        assert_eq!(
+            bound_sub.workspace_path.as_deref(),
+            Some(r"D:\Projects\TaskHUD")
+        );
+
+        // Duplicate binding to a different project must fail.
+        assert!(matches!(
+            set_project_workspace_path(&mut conn, &root_proj.id, Some(r"d:\projects\taskhud")),
+            Err(AppError::ValidationError(_))
+        ));
+
+        // Case-insensitive exact match.
+        let exact = find_project_by_workspace_path(&conn, "d:/projects/taskhud")
+            .expect("exact lookup")
+            .expect("found exact");
+        assert_eq!(exact.id, sub_proj.id);
+
+        // Longest ancestor match wins over shallower ancestor.
+        let nested =
+            find_project_by_workspace_path(&conn, r"D:\Projects\TASKHUD\crates\taskhud-core\src")
+                .expect("nested lookup")
+                .expect("found nested");
+        assert_eq!(nested.id, sub_proj.id);
+
+        // Sibling prefix (`TaskHUD-Extra`) must NOT match `TaskHUD`, falls back to `D:\Projects`.
+        let sibling = find_project_by_workspace_path(&conn, r"D:\Projects\TaskHUD-Extra")
+            .expect("sibling lookup")
+            .expect("falls back to parent");
+        assert_eq!(sibling.id, root_proj.id);
+
+        // Completely unrelated path returns None (never mutates DB).
+        assert!(find_project_by_workspace_path(&conn, r"C:\Unrelated\Repo")
+            .expect("unrelated lookup")
+            .is_none());
+
+        // Clearing workspace_path unbinds cleanly.
+        let cleared = set_project_workspace_path(&mut conn, &sub_proj.id, None).expect("clear");
+        assert_eq!(cleared.workspace_path, None);
     }
 }

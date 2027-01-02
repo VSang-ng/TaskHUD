@@ -1,3 +1,4 @@
+pub mod activity_repo;
 pub mod migrations;
 pub mod projects_repo;
 pub mod settings_repo;

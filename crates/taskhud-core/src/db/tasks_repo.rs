@@ -3,9 +3,15 @@ use std::collections::HashSet;
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use uuid::Uuid;
 
-use crate::db::{now_ms, projects_repo};
+use crate::db::{activity_repo, now_ms, projects_repo};
 use crate::error::{AppError, AppResult};
 use crate::models::dto::{ProjectDetailUpdateDto, TaskDto, TASK_DESCRIPTION_MAX_CHARS};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtaskInput {
+    pub title: String,
+    pub description: Option<String>,
+}
 
 const MAX_TASK_TITLE_CHARS: usize = 240;
 
@@ -39,21 +45,22 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<TaskDto> {
     Ok(TaskDto {
         id: row.get(0)?,
         project_id: row.get(1)?,
-        title: row.get(2)?,
-        description: row.get(3)?,
-        is_done: row.get::<_, i64>(4)? != 0,
-        is_pinned_next: row.get::<_, i64>(5)? != 0,
-        sort_order: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
-        completed_at: row.get(9)?,
+        parent_task_id: row.get(2)?,
+        title: row.get(3)?,
+        description: row.get(4)?,
+        is_done: row.get::<_, i64>(5)? != 0,
+        is_pinned_next: row.get::<_, i64>(6)? != 0,
+        sort_order: row.get(7)?,
+        created_at: row.get(8)?,
+        updated_at: row.get(9)?,
+        completed_at: row.get(10)?,
     })
 }
 
 /// Fetches a single task by ID, returning `Ok(None)` if it does not exist.
 pub fn get_task_by_id(conn: &Connection, id: &str) -> AppResult<Option<TaskDto>> {
     conn.query_row(
-        "SELECT id, project_id, title, description, is_done, is_pinned_next, sort_order,
+        "SELECT id, project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order,
                 created_at, updated_at, completed_at
          FROM tasks
          WHERE id = ?1",
@@ -65,12 +72,15 @@ pub fn get_task_by_id(conn: &Connection, id: &str) -> AppResult<Option<TaskDto>>
 }
 
 /// Returns the single Next Action for a project (`is_pinned_next DESC, sort_order ASC, created_at ASC`).
+///
+/// Strictly considers open **root** tasks (`parent_task_id IS NULL`) so subtasks never displace
+/// their parent as the project's single Next Action.
 pub fn get_next_action(conn: &Connection, project_id: &str) -> AppResult<Option<TaskDto>> {
     conn.query_row(
-        "SELECT id, project_id, title, description, is_done, is_pinned_next, sort_order,
+        "SELECT id, project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order,
                 created_at, updated_at, completed_at
          FROM tasks
-         WHERE project_id = ?1 AND is_done = 0
+         WHERE project_id = ?1 AND is_done = 0 AND parent_task_id IS NULL
          ORDER BY is_pinned_next DESC, sort_order ASC, created_at ASC
          LIMIT 1",
         params![project_id],
@@ -84,7 +94,7 @@ pub fn get_next_action(conn: &Connection, project_id: &str) -> AppResult<Option<
 /// followed by completed tasks (most recently completed first).
 pub fn list_tasks_for_project(conn: &Connection, project_id: &str) -> AppResult<Vec<TaskDto>> {
     let mut stmt = conn.prepare(
-        "SELECT id, project_id, title, description, is_done, is_pinned_next, sort_order,
+        "SELECT id, project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order,
                 created_at, updated_at, completed_at
          FROM tasks
          WHERE project_id = ?1
@@ -104,8 +114,28 @@ pub fn list_tasks_for_project(conn: &Connection, project_id: &str) -> AppResult<
     Ok(tasks)
 }
 
+/// Lists direct subtasks of `parent_task_id`, ordered by open-first then `sort_order ASC, created_at ASC`.
+pub fn list_subtasks_for_parent(
+    conn: &Connection,
+    parent_task_id: &str,
+) -> AppResult<Vec<TaskDto>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order,
+                created_at, updated_at, completed_at
+         FROM tasks
+         WHERE parent_task_id = ?1
+         ORDER BY is_done ASC, sort_order ASC, created_at ASC",
+    )?;
+    let rows = stmt.query_map(params![parent_task_id], row_to_task)?;
+    let mut subtasks = Vec::new();
+    for row in rows {
+        subtasks.push(row?);
+    }
+    Ok(subtasks)
+}
+
 pub fn create_task(conn: &mut Connection, project_id: &str, title: &str) -> AppResult<TaskDto> {
-    create_task_with_options(conn, project_id, title, None, false)
+    create_task_with_parent_options(conn, project_id, title, None, false, None)
 }
 
 pub fn create_task_with_description(
@@ -114,10 +144,10 @@ pub fn create_task_with_description(
     title: &str,
     description: &str,
 ) -> AppResult<TaskDto> {
-    create_task_with_options(conn, project_id, title, Some(description), false)
+    create_task_with_parent_options(conn, project_id, title, Some(description), false, None)
 }
 
-/// Atomically creates a new open task in `project_id`, optionally pinning it as the project's
+/// Atomically creates a new open root task in `project_id`, optionally pinning it as the project's
 /// Next Action (unpinning any previously pinned open task in the same `IMMEDIATE` transaction).
 pub fn create_task_with_options(
     conn: &mut Connection,
@@ -126,8 +156,32 @@ pub fn create_task_with_options(
     description: Option<&str>,
     pin_as_next: bool,
 ) -> AppResult<TaskDto> {
+    create_task_with_parent_options(conn, project_id, title, description, pin_as_next, None)
+}
+
+/// Atomically creates a root task or 1-level subtask in `project_id`.
+///
+/// Enforces:
+/// - Subtasks MUST reference an existing root task (`parent.parent_task_id IS NULL`) in the same project.
+/// - Subtasks MUST NEVER be pinned (`pin_as_next == true` is rejected when `parent_task_id.is_some()`).
+pub fn create_task_with_parent_options(
+    conn: &mut Connection,
+    project_id: &str,
+    title: &str,
+    description: Option<&str>,
+    pin_as_next: bool,
+    parent_task_id: Option<&str>,
+) -> AppResult<TaskDto> {
     let valid_title = validate_task_title(title)?;
     let valid_description = validate_task_description(description.unwrap_or(""))?;
+    let trimmed_parent = parent_task_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if trimmed_parent.is_some() && pin_as_next {
+        return Err(AppError::ValidationError(
+            "Subtasks cannot be pinned as Next Action".to_string(),
+        ));
+    }
+
     let id = Uuid::new_v4().to_string();
     let now = now_ms();
 
@@ -148,13 +202,50 @@ pub fn create_task_with_options(
         )));
     }
 
-    let sort_order: i64 = tx.query_row(
-        "SELECT COALESCE(MAX(sort_order), 0) + 100
-         FROM tasks
-         WHERE project_id = ?1 AND is_done = 0",
-        params![project_id],
-        |row| row.get(0),
-    )?;
+    let resolved_parent_id = if let Some(pid) = trimmed_parent {
+        let parent_row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT project_id, parent_task_id FROM tasks WHERE id = ?1",
+                params![pid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((parent_proj, parent_of_parent)) = parent_row else {
+            return Err(AppError::NotFound(format!("Parent task '{pid}' not found")));
+        };
+        if parent_proj != project_id {
+            return Err(AppError::ValidationError(format!(
+                "Parent task '{pid}' belongs to project '{parent_proj}', not '{project_id}'"
+            )));
+        }
+        if parent_of_parent.is_some() {
+            return Err(AppError::ValidationError(
+                "Maximum 1-level subtask depth exceeded: cannot add a subtask under another subtask"
+                    .to_string(),
+            ));
+        }
+        Some(pid.to_string())
+    } else {
+        None
+    };
+
+    let sort_order: i64 = if let Some(ref pid) = resolved_parent_id {
+        tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 100
+             FROM tasks
+             WHERE parent_task_id = ?1",
+            params![pid],
+            |row| row.get(0),
+        )?
+    } else {
+        tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 100
+             FROM tasks
+             WHERE project_id = ?1 AND is_done = 0 AND parent_task_id IS NULL",
+            params![project_id],
+            |row| row.get(0),
+        )?
+    };
 
     if pin_as_next {
         tx.execute(
@@ -168,11 +259,12 @@ pub fn create_task_with_options(
     let pinned_flag: i64 = if pin_as_next { 1 } else { 0 };
 
     tx.execute(
-        "INSERT INTO tasks (id, project_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
-         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, ?7, ?7, NULL)",
+        "INSERT INTO tasks (id, project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?8, NULL)",
         params![
             id,
             project_id,
+            resolved_parent_id,
             valid_title,
             valid_description,
             pinned_flag,
@@ -191,6 +283,7 @@ pub fn create_task_with_options(
     Ok(TaskDto {
         id,
         project_id: project_id.to_string(),
+        parent_task_id: resolved_parent_id,
         title: valid_title,
         description: valid_description,
         is_done: false,
@@ -200,6 +293,118 @@ pub fn create_task_with_options(
         updated_at: now,
         completed_at: None,
     })
+}
+
+/// Atomically breaks down an existing root task into 1-level subtasks inside a single
+/// `TransactionBehavior::Immediate` transaction (rolling back cleanly on any validation error)
+/// and records a `task_broken_down` activity log entry.
+pub fn break_down_task(
+    conn: &mut Connection,
+    parent_task_id: &str,
+    items: &[SubtaskInput],
+    source: Option<&str>,
+) -> AppResult<Vec<TaskDto>> {
+    let pid = parent_task_id.trim();
+    if pid.is_empty() {
+        return Err(AppError::ValidationError(
+            "Parent task ID cannot be empty".to_string(),
+        ));
+    }
+    if items.is_empty() {
+        return Err(AppError::ValidationError(
+            "At least one subtask is required for break_down_task".to_string(),
+        ));
+    }
+
+    // Pre-validate every item before acquiring a write lock.
+    let mut validated_items: Vec<(String, String)> = Vec::with_capacity(items.len());
+    for item in items {
+        let valid_title = validate_task_title(&item.title)?;
+        let valid_desc = validate_task_description(item.description.as_deref().unwrap_or(""))?;
+        validated_items.push((valid_title, valid_desc));
+    }
+
+    let now = now_ms();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let parent_row: Option<(String, Option<String>, String)> = tx
+        .query_row(
+            "SELECT project_id, parent_task_id, title FROM tasks WHERE id = ?1",
+            params![pid],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+
+    let Some((project_id, parent_of_parent, parent_title)) = parent_row else {
+        return Err(AppError::NotFound(format!("Parent task '{pid}' not found")));
+    };
+
+    if parent_of_parent.is_some() {
+        return Err(AppError::ValidationError(
+            "Maximum 1-level subtask depth exceeded: cannot break down a subtask".to_string(),
+        ));
+    }
+
+    let mut next_sort_order: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(sort_order), 0) + 100 FROM tasks WHERE parent_task_id = ?1",
+        params![pid],
+        |row| row.get(0),
+    )?;
+
+    let mut created = Vec::with_capacity(validated_items.len());
+    for (idx, (title, description)) in validated_items.into_iter().enumerate() {
+        let id = Uuid::new_v4().to_string();
+        let ts = now + idx as i64;
+        let sort_order = next_sort_order;
+        next_sort_order = next_sort_order.saturating_add(100);
+
+        tx.execute(
+            "INSERT INTO tasks (id, project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 0, ?6, ?7, ?7, NULL)",
+            params![id, project_id, pid, title, description, sort_order, ts],
+        )?;
+
+        created.push(TaskDto {
+            id,
+            project_id: project_id.clone(),
+            parent_task_id: Some(pid.to_string()),
+            title,
+            description,
+            is_done: false,
+            is_pinned_next: false,
+            sort_order,
+            created_at: ts,
+            updated_at: ts,
+            completed_at: None,
+        });
+    }
+
+    let activity_source = source
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(activity_repo::DEFAULT_ACTIVITY_SOURCE);
+    let summary = format!(
+        "Broke down '{}' into {} subtask(s)",
+        parent_title,
+        created.len()
+    );
+    activity_repo::record_activity_tx(
+        &tx,
+        &project_id,
+        Some(pid),
+        "task_broken_down",
+        activity_source,
+        &summary,
+        now,
+    )?;
+
+    tx.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    tx.commit()?;
+    Ok(created)
 }
 
 pub fn update_task_title(conn: &mut Connection, id: &str, title: &str) -> AppResult<TaskDto> {
@@ -245,7 +450,7 @@ pub fn update_task_details(
     )?;
 
     let task = tx.query_row(
-        "SELECT id, project_id, title, description, is_done, is_pinned_next, sort_order,
+        "SELECT id, project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order,
                 created_at, updated_at, completed_at
          FROM tasks
          WHERE id = ?1",
@@ -268,17 +473,23 @@ pub fn pin_task_as_next(conn: &mut Connection, id: &str) -> AppResult<Vec<TaskDt
     let now = now_ms();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let target: Option<(String, i64)> = tx
+    let target: Option<(String, i64, Option<String>)> = tx
         .query_row(
-            "SELECT project_id, is_done FROM tasks WHERE id = ?1",
+            "SELECT project_id, is_done, parent_task_id FROM tasks WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
 
-    let Some((project_id, is_done)) = target else {
+    let Some((project_id, is_done, parent_task_id)) = target else {
         return Err(AppError::NotFound(format!("Task '{id}' not found")));
     };
+
+    if parent_task_id.is_some() {
+        return Err(AppError::ValidationError(
+            "Cannot pin a subtask as Next Action".to_string(),
+        ));
+    }
 
     if is_done != 0 {
         return Err(AppError::ValidationError(
@@ -311,28 +522,50 @@ pub fn pin_task_as_next(conn: &mut Connection, id: &str) -> AppResult<Vec<TaskDt
 
 /// Atomically toggles a task's completion status.
 /// - `false -> true`: clears `is_pinned_next`, sets `completed_at = now_ms`, returns `previous_was_pinned`.
+///   When completing a subtask (`parent_task_id IS NOT NULL`) and **zero open subtasks remain** under
+///   an open parent, automatically completes the parent in the same transaction, records a
+///   `parent_auto_completed` activity log entry, and returns `auto_completed_parent_id` +
+///   `parent_previous_was_pinned`.
 /// - `true -> false`: clears `completed_at`; when `restore_pinned == true`, clears any other pinned task
-///   in the project and restores `is_pinned_next = 1` on this task.
+///   in the project and restores `is_pinned_next = 1` on this root task (rejected for subtasks).
 pub fn toggle_task_done(
     conn: &mut Connection,
     id: &str,
     is_done: bool,
     restore_pinned: bool,
 ) -> AppResult<ProjectDetailUpdateDto> {
+    toggle_task_done_with_source(conn, id, is_done, restore_pinned, None)
+}
+
+/// Like [`toggle_task_done`], allowing callers (MCP/CLI) to pass an explicit activity `source`
+/// for `parent_auto_completed` attribution.
+pub fn toggle_task_done_with_source(
+    conn: &mut Connection,
+    id: &str,
+    is_done: bool,
+    restore_pinned: bool,
+    source: Option<&str>,
+) -> AppResult<ProjectDetailUpdateDto> {
     let now = now_ms();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let existing: Option<(String, i64, i64)> = tx
+    let existing: Option<(String, Option<String>, i64, i64)> = tx
         .query_row(
-            "SELECT project_id, is_done, is_pinned_next FROM tasks WHERE id = ?1",
+            "SELECT project_id, parent_task_id, is_done, is_pinned_next FROM tasks WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
-    let Some((project_id, cur_done, cur_pinned)) = existing else {
+    let Some((project_id, parent_task_id, cur_done, cur_pinned)) = existing else {
         return Err(AppError::NotFound(format!("Task '{id}' not found")));
     };
+
+    if !is_done && restore_pinned && parent_task_id.is_some() {
+        return Err(AppError::ValidationError(
+            "Cannot restore pinned state on a subtask".to_string(),
+        ));
+    }
 
     let previous_was_pinned = cur_pinned != 0;
 
@@ -346,8 +579,13 @@ pub fn toggle_task_done(
             project,
             tasks,
             previous_was_pinned,
+            auto_completed_parent_id: None,
+            parent_previous_was_pinned: false,
         });
     }
+
+    let mut auto_completed_parent_id: Option<String> = None;
+    let mut parent_previous_was_pinned = false;
 
     if is_done {
         tx.execute(
@@ -359,6 +597,59 @@ pub fn toggle_task_done(
              WHERE id = ?1",
             params![id, now],
         )?;
+
+        // Subtask -> Parent auto-complete when the last open subtask finishes.
+        if let Some(ref pid) = parent_task_id {
+            let remaining_open: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ?1 AND is_done = 0",
+                params![pid],
+                |row| row.get(0),
+            )?;
+
+            if remaining_open == 0 {
+                let parent_state: Option<(i64, i64, String)> = tx
+                    .query_row(
+                        "SELECT is_done, is_pinned_next, title FROM tasks WHERE id = ?1",
+                        params![pid],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+
+                if let Some((parent_done, parent_pinned, parent_title)) = parent_state {
+                    if parent_done == 0 {
+                        parent_previous_was_pinned = parent_pinned != 0;
+                        tx.execute(
+                            "UPDATE tasks
+                             SET is_done = 1,
+                                 is_pinned_next = 0,
+                                 completed_at = ?2,
+                                 updated_at = ?2
+                             WHERE id = ?1",
+                            params![pid, now],
+                        )?;
+
+                        let activity_source = source
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(activity_repo::DEFAULT_ACTIVITY_SOURCE);
+                        let summary = format!(
+                            "Auto-completed parent '{}' after finishing last subtask",
+                            parent_title
+                        );
+                        activity_repo::record_activity_tx(
+                            &tx,
+                            &project_id,
+                            Some(pid),
+                            "parent_auto_completed",
+                            activity_source,
+                            &summary,
+                            now,
+                        )?;
+                        auto_completed_parent_id = Some(pid.clone());
+                    }
+                }
+            }
+        }
     } else if restore_pinned {
         tx.execute(
             "UPDATE tasks
@@ -401,6 +692,101 @@ pub fn toggle_task_done(
         project,
         tasks,
         previous_was_pinned,
+        auto_completed_parent_id,
+        parent_previous_was_pinned,
+    })
+}
+
+/// Atomically undoes a subtask completion that triggered parent auto-complete (4s Undo):
+/// reopens both `subtask_id` and `auto_completed_parent_id`, restoring the parent's
+/// `is_pinned_next = 1` flag when `parent_previous_was_pinned == true`, inside one `IMMEDIATE` tx.
+pub fn undo_subtask_auto_complete(
+    conn: &mut Connection,
+    subtask_id: &str,
+    auto_completed_parent_id: &str,
+    parent_previous_was_pinned: bool,
+) -> AppResult<ProjectDetailUpdateDto> {
+    let now = now_ms();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    let sub_row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT project_id, parent_task_id FROM tasks WHERE id = ?1",
+            params![subtask_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((project_id, actual_parent)) = sub_row else {
+        return Err(AppError::NotFound(format!(
+            "Subtask '{subtask_id}' not found"
+        )));
+    };
+    if actual_parent.as_deref() != Some(auto_completed_parent_id) {
+        return Err(AppError::ValidationError(format!(
+            "Task '{subtask_id}' is not a direct subtask of '{auto_completed_parent_id}'"
+        )));
+    }
+
+    let parent_exists = tx
+        .query_row(
+            "SELECT 1 FROM tasks WHERE id = ?1 AND project_id = ?2 AND parent_task_id IS NULL",
+            params![auto_completed_parent_id, project_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some();
+    if !parent_exists {
+        return Err(AppError::NotFound(format!(
+            "Parent task '{auto_completed_parent_id}' not found"
+        )));
+    }
+
+    // Reopen child subtask (never pinned).
+    tx.execute(
+        "UPDATE tasks
+         SET is_done = 0, is_pinned_next = 0, completed_at = NULL, updated_at = ?2
+         WHERE id = ?1",
+        params![subtask_id, now],
+    )?;
+
+    // Reopen parent and restore pin state if requested.
+    if parent_previous_was_pinned {
+        tx.execute(
+            "UPDATE tasks
+             SET is_pinned_next = 0, updated_at = ?2
+             WHERE project_id = ?1 AND is_pinned_next = 1",
+            params![project_id, now],
+        )?;
+        tx.execute(
+            "UPDATE tasks
+             SET is_done = 0, is_pinned_next = 1, completed_at = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![auto_completed_parent_id, now],
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE tasks
+             SET is_done = 0, is_pinned_next = 0, completed_at = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![auto_completed_parent_id, now],
+        )?;
+    }
+
+    tx.execute(
+        "UPDATE projects SET updated_at = ?1 WHERE id = ?2",
+        params![now, project_id],
+    )?;
+
+    tx.commit()?;
+
+    let project = projects_repo::get_project_summary(conn, &project_id)?;
+    let tasks = list_tasks_for_project(conn, &project_id)?;
+    Ok(ProjectDetailUpdateDto {
+        project,
+        tasks,
+        previous_was_pinned: false,
+        auto_completed_parent_id: None,
+        parent_previous_was_pinned: false,
     })
 }
 
@@ -821,5 +1207,188 @@ mod tests {
             .expect("t2 after");
         assert!(!t2_after.is_done);
         assert_eq!(t2_after.updated_at, orig_t2_updated);
+    }
+
+    #[test]
+    fn subtasks_enforce_one_level_depth_never_pinned_and_root_next_action() {
+        let mut conn = open_test_db();
+        let p1 = projects_repo::create_project(&mut conn, "Alpha", "#F59E0B").expect("p1");
+        let p2 = projects_repo::create_project(&mut conn, "Beta", "#38BDF8").expect("p2");
+
+        let root = create_task(&mut conn, &p1.id, "Parent epic").expect("root");
+        let sub = create_task_with_parent_options(
+            &mut conn,
+            &p1.id,
+            "Child step 1",
+            Some("details"),
+            false,
+            Some(&root.id),
+        )
+        .expect("create subtask");
+        assert_eq!(sub.parent_task_id.as_deref(), Some(root.id.as_str()));
+        assert!(!sub.is_pinned_next);
+
+        // Grandchild rejected.
+        assert!(matches!(
+            create_task_with_parent_options(
+                &mut conn,
+                &p1.id,
+                "Grandchild",
+                None,
+                false,
+                Some(&sub.id)
+            ),
+            Err(AppError::ValidationError(_))
+        ));
+
+        // Cross-project parent rejected.
+        assert!(matches!(
+            create_task_with_parent_options(
+                &mut conn,
+                &p2.id,
+                "Wrong proj",
+                None,
+                false,
+                Some(&root.id)
+            ),
+            Err(AppError::ValidationError(_))
+        ));
+
+        // Pinning a subtask (on create or via pin_task_as_next) rejected.
+        assert!(matches!(
+            create_task_with_parent_options(
+                &mut conn,
+                &p1.id,
+                "Pinned sub",
+                None,
+                true,
+                Some(&root.id)
+            ),
+            Err(AppError::ValidationError(_))
+        ));
+        assert!(matches!(
+            pin_task_as_next(&mut conn, &sub.id),
+            Err(AppError::ValidationError(_))
+        ));
+
+        // Parent remains Next Action even when root is completed (subtask cannot become Next Action).
+        let next = get_next_action(&conn, &p1.id).expect("next").expect("some");
+        assert_eq!(next.id, root.id);
+    }
+
+    #[test]
+    fn break_down_task_is_atomic_and_subtask_auto_completes_parent_with_undo() {
+        let mut conn = open_test_db();
+        let proj = projects_repo::create_project(&mut conn, "Core", "#10B981").expect("proj");
+        let parent =
+            create_task_with_options(&mut conn, &proj.id, "Ship v1.6", None, true).expect("parent");
+        let other = create_task(&mut conn, &proj.id, "Next epic").expect("other");
+
+        // Invalid second item rolls back entire break_down_task atomically.
+        assert!(matches!(
+            break_down_task(
+                &mut conn,
+                &parent.id,
+                &[
+                    SubtaskInput {
+                        title: "Valid step".to_string(),
+                        description: None
+                    },
+                    SubtaskInput {
+                        title: "   ".to_string(),
+                        description: None
+                    }
+                ],
+                Some("claude-code")
+            ),
+            Err(AppError::ValidationError(_))
+        ));
+        assert!(list_subtasks_for_parent(&conn, &parent.id)
+            .expect("list")
+            .is_empty());
+
+        // Valid atomic break_down_task creates 2 subtasks + activity log.
+        let subs = break_down_task(
+            &mut conn,
+            &parent.id,
+            &[
+                SubtaskInput {
+                    title: "Step 1".to_string(),
+                    description: Some("First".to_string()),
+                },
+                SubtaskInput {
+                    title: "Step 2".to_string(),
+                    description: None,
+                },
+            ],
+            Some("claude-code"),
+        )
+        .expect("break_down_task");
+        assert_eq!(subs.len(), 2);
+
+        // Completing first subtask leaves parent open.
+        let res1 = toggle_task_done_with_source(&mut conn, &subs[0].id, true, false, Some("codex"))
+            .expect("done sub 1");
+        assert_eq!(res1.auto_completed_parent_id, None);
+        assert!(!res1.parent_previous_was_pinned);
+        assert_eq!(
+            res1.project.next_action.as_ref().map(|t| t.id.as_str()),
+            Some(parent.id.as_str())
+        );
+
+        // Completing last open subtask auto-completes pinned parent + logs `parent_auto_completed`.
+        let res2 = toggle_task_done_with_source(&mut conn, &subs[1].id, true, false, Some("codex"))
+            .expect("done sub 2");
+        assert_eq!(
+            res2.auto_completed_parent_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert!(res2.parent_previous_was_pinned);
+        assert_eq!(
+            res2.project.next_action.as_ref().map(|t| t.id.as_str()),
+            Some(other.id.as_str())
+        );
+        let parent_done = res2
+            .tasks
+            .iter()
+            .find(|t| t.id == parent.id)
+            .expect("parent in tasks");
+        assert!(parent_done.is_done);
+        assert!(!parent_done.is_pinned_next);
+
+        let logs =
+            activity_repo::list_activity_logs(&conn, &proj.id, 10, Some("parent_auto_completed"))
+                .expect("logs");
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].source, "codex");
+        assert_eq!(logs[0].task_id.as_deref(), Some(parent.id.as_str()));
+
+        // Pin `other` before undo to verify atomic undo unpins `other` and restores parent pin.
+        pin_task_as_next(&mut conn, &other.id).expect("pin other");
+        let undone = undo_subtask_auto_complete(
+            &mut conn,
+            &subs[1].id,
+            &parent.id,
+            res2.parent_previous_was_pinned,
+        )
+        .expect("undo auto complete");
+        assert_eq!(
+            undone.project.next_action.as_ref().map(|t| t.id.as_str()),
+            Some(parent.id.as_str())
+        );
+        let restored_parent = undone
+            .tasks
+            .iter()
+            .find(|t| t.id == parent.id)
+            .expect("restored parent");
+        assert!(!restored_parent.is_done);
+        assert!(restored_parent.is_pinned_next);
+        let restored_sub = undone
+            .tasks
+            .iter()
+            .find(|t| t.id == subs[1].id)
+            .expect("restored sub");
+        assert!(!restored_sub.is_done);
+        assert!(!restored_sub.is_pinned_next);
     }
 }

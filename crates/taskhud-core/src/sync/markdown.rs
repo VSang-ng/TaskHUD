@@ -20,7 +20,7 @@
 //! ```
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use uuid::Uuid;
 
@@ -35,6 +35,7 @@ const PIN_MARKER: char = '⚡';
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedMarkdownTask {
     pub id: String,
+    pub parent_task_id: Option<String>,
     pub title: String,
     pub description: String,
     pub is_done: bool,
@@ -282,24 +283,54 @@ pub fn has_taskhud_frontmatter(content: &str) -> bool {
 }
 
 /// Serializes a project and its tasks into the canonical TaskHUD Markdown format.
+///
+/// - When no tasks have `parent_task_id`, emits byte-for-byte identical Markdown to v1.5.
+/// - When 1-level subtasks exist, emits them indented 2 spaces beneath their parent task
+///   (`  - [ ] ... <!-- taskhud:id=...,parent=...,order=... -->`) with 4-space indented `    > ` descriptions.
+/// - NEVER serializes machine-local `workspace_path` or `activity_logs`.
 pub fn serialize_project_markdown(project: &ProjectSummaryDto, tasks: &[TaskDto]) -> String {
-    let mut ordered_tasks: Vec<&TaskDto> = tasks.iter().collect();
-    ordered_tasks.sort_by(|a, b| match (a.is_done, b.is_done) {
-        (false, true) => Ordering::Less,
-        (true, false) => Ordering::Greater,
-        (false, false) => b
-            .is_pinned_next
-            .cmp(&a.is_pinned_next)
-            .then_with(|| a.sort_order.cmp(&b.sort_order))
-            .then_with(|| a.created_at.cmp(&b.created_at))
-            .then_with(|| a.id.cmp(&b.id)),
-        (true, true) => b
-            .completed_at
-            .unwrap_or(b.updated_at)
-            .cmp(&a.completed_at.unwrap_or(a.updated_at))
-            .then_with(|| a.sort_order.cmp(&b.sort_order))
-            .then_with(|| a.id.cmp(&b.id)),
-    });
+    let root_id_set: HashSet<&str> = tasks
+        .iter()
+        .filter(|t| t.parent_task_id.is_none())
+        .map(|t| t.id.as_str())
+        .collect();
+
+    let mut roots: Vec<&TaskDto> = Vec::new();
+    let mut children_by_parent: HashMap<&str, Vec<&TaskDto>> = HashMap::new();
+
+    for task in tasks {
+        if let Some(pid) = task.parent_task_id.as_deref() {
+            if root_id_set.contains(pid) {
+                children_by_parent.entry(pid).or_default().push(task);
+                continue;
+            }
+        }
+        roots.push(task);
+    }
+
+    let task_cmp = |a: &&TaskDto, b: &&TaskDto| -> Ordering {
+        match (a.is_done, b.is_done) {
+            (false, true) => Ordering::Less,
+            (true, false) => Ordering::Greater,
+            (false, false) => b
+                .is_pinned_next
+                .cmp(&a.is_pinned_next)
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id)),
+            (true, true) => b
+                .completed_at
+                .unwrap_or(b.updated_at)
+                .cmp(&a.completed_at.unwrap_or(a.updated_at))
+                .then_with(|| a.sort_order.cmp(&b.sort_order))
+                .then_with(|| a.id.cmp(&b.id)),
+        }
+    };
+
+    roots.sort_by(task_cmp);
+    for children in children_by_parent.values_mut() {
+        children.sort_by(task_cmp);
+    }
 
     let mut out = String::new();
     out.push_str("---\n");
@@ -323,9 +354,9 @@ pub fn serialize_project_markdown(project: &ProjectSummaryDto, tasks: &[TaskDto]
     let safe_heading = sanitize_single_line(&project.name);
     out.push_str(&format!("# {safe_heading}\n"));
 
-    if !ordered_tasks.is_empty() {
+    if !roots.is_empty() {
         out.push('\n');
-        for task in ordered_tasks {
+        for task in roots {
             let safe_title = sanitize_single_line(&task.title);
             let safe_id = sanitize_single_line(&task.id);
             if task.is_done {
@@ -351,6 +382,29 @@ pub fn serialize_project_markdown(project: &ProjectSummaryDto, tasks: &[TaskDto]
                         out.push_str("  >\n");
                     } else {
                         out.push_str(&format!("  > {desc_line}\n"));
+                    }
+                }
+            }
+
+            if let Some(subtasks) = children_by_parent.get(task.id.as_str()) {
+                for sub in subtasks {
+                    let sub_title = sanitize_single_line(&sub.title);
+                    let sub_id = sanitize_single_line(&sub.id);
+                    let checkbox = if sub.is_done { "x" } else { " " };
+                    out.push_str(&format!(
+                        "  - [{checkbox}] {sub_title} <!-- taskhud:id={sub_id},parent={safe_id},order={} -->\n",
+                        sub.sort_order
+                    ));
+                    if !sub.description.is_empty() {
+                        let normalized_desc =
+                            sub.description.replace("\r\n", "\n").replace('\r', "\n");
+                        for desc_line in normalized_desc.split('\n') {
+                            if desc_line.is_empty() {
+                                out.push_str("    >\n");
+                            } else {
+                                out.push_str(&format!("    > {desc_line}\n"));
+                            }
+                        }
                     }
                 }
             }
@@ -464,6 +518,7 @@ pub fn parse_project_markdown(content: &str) -> AppResult<ParsedMarkdownProject>
 
 struct RawParsedTask {
     id: String,
+    parent_task_id: Option<String>,
     title: String,
     description_lines: Vec<String>,
     is_done: bool,
@@ -492,20 +547,21 @@ fn parse_task_description_quote_line(line: &str) -> Option<&str> {
 fn parse_checklist_tasks(body: &str) -> AppResult<Vec<ParsedMarkdownTask>> {
     let mut raw_tasks: Vec<RawParsedTask> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut root_ids: HashSet<String> = HashSet::new();
+    let mut last_root_id: Option<String> = None;
     let mut collecting_desc_for_last = false;
 
     for line in body.lines() {
-        if let Some((is_done, remainder)) = parse_checklist_prefix(line) {
+        if let Some((is_indented, is_done, remainder)) = parse_checklist_prefix(line) {
             let (text_part, meta) = split_taskhud_comment(remainder);
             let trimmed_text = text_part.trim();
 
-            // When TaskHUD metadata (`meta.id`) is present, trust ONLY `meta.pinned` for pin
-            // state. Only strip ONE leading `⚡` (plus optional single separator space) when
-            // `meta.pinned == true` to undo TaskHUD's own serialized pin marker, so literal
-            // leading `⚡` in unpinned, done, or pinned task titles round-trips losslessly.
-            // When `meta.id` is absent (human-added task in Obsidian), keep `- [ ] ⚡ Title`
-            // shorthand to mark the new task pinned.
-            let (human_pinned_shorthand, parsed_title_text) = if meta.id.is_some() {
+            let is_subtask = is_indented || meta.parent.is_some();
+
+            // Subtasks can NEVER be pinned (ignore pin shorthand / meta.pinned on subtasks).
+            let (human_pinned_shorthand, parsed_title_text) = if is_subtask {
+                (false, trimmed_text)
+            } else if meta.id.is_some() {
                 if meta.pinned {
                     if let Some(after_bolt) = trimmed_text.strip_prefix(PIN_MARKER) {
                         let stripped = after_bolt.strip_prefix(' ').unwrap_or(after_bolt).trim();
@@ -538,13 +594,32 @@ fn parse_checklist_tasks(body: &str) -> AppResult<Vec<ParsedMarkdownTask>> {
             };
             seen_ids.insert(task_id.clone());
 
+            let resolved_parent_id = if is_subtask {
+                let candidate_parent = meta
+                    .parent
+                    .filter(|p| !p.is_empty() && p != &task_id)
+                    .or_else(|| last_root_id.clone());
+                // Clamp to 1-level depth: if explicit parent isn't a root seen yet, keep it for
+                // post-pass validation (or fall back to `last_root_id` if it points to a subtask).
+                match candidate_parent {
+                    Some(pid) if root_ids.contains(&pid) => Some(pid),
+                    Some(pid) if !seen_ids.contains(&pid) => Some(pid),
+                    _ => last_root_id.clone(),
+                }
+            } else {
+                root_ids.insert(task_id.clone());
+                last_root_id = Some(task_id.clone());
+                None
+            };
+
             raw_tasks.push(RawParsedTask {
                 id: task_id,
+                parent_task_id: resolved_parent_id,
                 title: validated_title,
                 description_lines: Vec::new(),
                 is_done,
-                human_pinned_shorthand,
-                meta_pinned: meta.pinned,
+                human_pinned_shorthand: !is_subtask && human_pinned_shorthand,
+                meta_pinned: !is_subtask && meta.pinned,
                 explicit_sort_order: meta.sort_order,
             });
             collecting_desc_for_last = true;
@@ -562,18 +637,26 @@ fn parse_checklist_tasks(body: &str) -> AppResult<Vec<ParsedMarkdownTask>> {
         }
     }
 
-    // Enforce invariant: at most 1 open task is pinned as Next Action.
-    // Priority: if the user newly added a human shorthand `⚡` task in Obsidian (no TaskHUD id),
-    // prefer that newly human-pinned open task; otherwise take the first open task with `pinned=true`.
+    // Validate any forward-referenced `parent=...` IDs against final root_ids set so subtasks
+    // always reference a real root in this file (or become roots if orphaned).
+    for raw in &mut raw_tasks {
+        if let Some(ref pid) = raw.parent_task_id {
+            if !root_ids.contains(pid) || pid == &raw.id {
+                raw.parent_task_id = None;
+            }
+        }
+    }
+
+    // Enforce invariant: at most 1 open ROOT task is pinned as Next Action.
     let chosen_pinned_idx = raw_tasks
         .iter()
         .enumerate()
-        .find(|(_, t)| !t.is_done && t.human_pinned_shorthand)
+        .find(|(_, t)| !t.is_done && t.parent_task_id.is_none() && t.human_pinned_shorthand)
         .or_else(|| {
             raw_tasks
                 .iter()
                 .enumerate()
-                .find(|(_, t)| !t.is_done && t.meta_pinned)
+                .find(|(_, t)| !t.is_done && t.parent_task_id.is_none() && t.meta_pinned)
         })
         .map(|(idx, _)| idx);
 
@@ -582,7 +665,8 @@ fn parse_checklist_tasks(body: &str) -> AppResult<Vec<ParsedMarkdownTask>> {
     let mut tasks = Vec::with_capacity(raw_tasks.len());
 
     for (idx, raw) in raw_tasks.into_iter().enumerate() {
-        let is_pinned_next = !raw.is_done && chosen_pinned_idx == Some(idx);
+        let is_pinned_next =
+            !raw.is_done && raw.parent_task_id.is_none() && chosen_pinned_idx == Some(idx);
         let sort_order = if let Some(explicit) = raw.explicit_sort_order {
             if raw.is_done {
                 next_done_sort_order = next_done_sort_order.max(explicit.saturating_add(100));
@@ -603,6 +687,7 @@ fn parse_checklist_tasks(body: &str) -> AppResult<Vec<ParsedMarkdownTask>> {
 
         tasks.push(ParsedMarkdownTask {
             id: raw.id,
+            parent_task_id: raw.parent_task_id,
             title: raw.title,
             description,
             is_done: raw.is_done,
@@ -617,6 +702,7 @@ fn parse_checklist_tasks(body: &str) -> AppResult<Vec<ParsedMarkdownTask>> {
 #[derive(Default)]
 struct TaskCommentMeta {
     id: Option<String>,
+    parent: Option<String>,
     pinned: bool,
     sort_order: Option<i64>,
 }
@@ -634,6 +720,7 @@ fn split_taskhud_comment(input: &str) -> (&str, TaskCommentMeta) {
                         let val = v.trim();
                         match key {
                             "id" if !val.is_empty() => meta.id = Some(val.to_string()),
+                            "parent" if !val.is_empty() => meta.parent = Some(val.to_string()),
                             "pinned" => {
                                 meta.pinned = val.eq_ignore_ascii_case("true") || val == "1"
                             }
@@ -651,14 +738,15 @@ fn split_taskhud_comment(input: &str) -> (&str, TaskCommentMeta) {
     (trimmed_end, TaskCommentMeta::default())
 }
 
-fn parse_checklist_prefix(line: &str) -> Option<(bool, &str)> {
+fn parse_checklist_prefix(line: &str) -> Option<(bool, bool, &str)> {
     let trimmed = line.trim_start();
+    let is_indented = trimmed.len() < line.len();
     let after_bullet = trimmed
         .strip_prefix("- ")
         .or_else(|| trimmed.strip_prefix("* "))?;
     if let Some(rest) = after_bullet.strip_prefix("[ ]") {
         if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-            return Some((false, rest));
+            return Some((is_indented, false, rest));
         }
     }
     if let Some(rest) = after_bullet
@@ -666,7 +754,7 @@ fn parse_checklist_prefix(line: &str) -> Option<(bool, &str)> {
         .or_else(|| after_bullet.strip_prefix("[X]"))
     {
         if rest.is_empty() || rest.starts_with(' ') || rest.starts_with('\t') {
-            return Some((true, rest));
+            return Some((is_indented, true, rest));
         }
     }
     None
@@ -728,6 +816,7 @@ mod tests {
             context_note:
                 "Đang làm dở: src\\auth.rs:42 — \"quotes\" & tiếng Việt có dấu\nDòng thứ 2"
                     .to_string(),
+            workspace_path: None,
             sort_order: 200,
             open_task_count: 2,
             done_task_count: 1,
@@ -741,6 +830,7 @@ mod tests {
             TaskDto {
                 id: "aaaaaaaa-0000-0000-0000-000000000001".to_string(),
                 project_id: project_id.to_string(),
+                parent_task_id: None,
                 title: "Sửa lỗi UTF-8 tiếng Việt cho bộ sync".to_string(),
                 description: "Ghi chú dòng 1: kiểm tra dấu tiếng Việt\n\nGhi chú dòng 3:\n  - giữ thụt lề 2 khoảng trắng".to_string(),
                 is_done: false,
@@ -753,6 +843,7 @@ mod tests {
             TaskDto {
                 id: "aaaaaaaa-0000-0000-0000-000000000002".to_string(),
                 project_id: project_id.to_string(),
+                parent_task_id: None,
                 title: "Viết test backup JSON & Markdown".to_string(),
                 description: String::new(),
                 is_done: false,
@@ -765,6 +856,7 @@ mod tests {
             TaskDto {
                 id: "aaaaaaaa-0000-0000-0000-000000000003".to_string(),
                 project_id: project_id.to_string(),
+                parent_task_id: None,
                 title: "Khởi tạo workspace Rust".to_string(),
                 description: "Done summary line".to_string(),
                 is_done: true,
@@ -929,6 +1021,7 @@ Some personal Obsidian note paragraph that should be ignored safely.
             color: "#F59E0B".to_string(),
             status: ProjectStatus::Active,
             context_note: String::new(),
+            workspace_path: None,
             sort_order: 0,
             open_task_count: 2,
             done_task_count: 1,
@@ -940,6 +1033,7 @@ Some personal Obsidian note paragraph that should be ignored safely.
             TaskDto {
                 id: "t-unpinned-bolt".to_string(),
                 project_id: project.id.clone(),
+                parent_task_id: None,
                 title: "⚡ Hotfix".to_string(),
                 description: String::new(),
                 is_done: false,
@@ -952,6 +1046,7 @@ Some personal Obsidian note paragraph that should be ignored safely.
             TaskDto {
                 id: "t-pinned-bolt".to_string(),
                 project_id: project.id.clone(),
+                parent_task_id: None,
                 title: "⚡ Pinned".to_string(),
                 description: String::new(),
                 is_done: false,
@@ -964,6 +1059,7 @@ Some personal Obsidian note paragraph that should be ignored safely.
             TaskDto {
                 id: "t-done-bolt".to_string(),
                 project_id: project.id.clone(),
+                parent_task_id: None,
                 title: "⚡ Done".to_string(),
                 description: String::new(),
                 is_done: true,
@@ -1060,5 +1156,73 @@ Some personal Obsidian note paragraph that should be ignored safely.
         assert_eq!(done_after.title, "⚡ Done");
         assert!(done_after.is_done);
         assert!(!done_after.is_pinned_next);
+    }
+
+    #[test]
+    fn markdown_subtasks_round_trip_and_omit_workspace_path() {
+        let mut project = sample_project();
+        project.workspace_path = Some(r"D:\Projects\TaskHUD".to_string());
+
+        let mut tasks = sample_tasks(&project.id);
+        let parent_id = tasks[0].id.clone();
+        tasks.push(TaskDto {
+            id: "bbbbbbbb-0000-0000-0000-000000000001".to_string(),
+            project_id: project.id.clone(),
+            parent_task_id: Some(parent_id.clone()),
+            title: "Subtask one".to_string(),
+            description: "Sub line 1\nSub line 2".to_string(),
+            is_done: false,
+            is_pinned_next: false,
+            sort_order: 100,
+            created_at: 110,
+            updated_at: 110,
+            completed_at: None,
+        });
+        tasks.push(TaskDto {
+            id: "bbbbbbbb-0000-0000-0000-000000000002".to_string(),
+            project_id: project.id.clone(),
+            parent_task_id: Some(parent_id.clone()),
+            title: "Subtask done".to_string(),
+            description: String::new(),
+            is_done: true,
+            is_pinned_next: false,
+            sort_order: 200,
+            created_at: 111,
+            updated_at: 112,
+            completed_at: Some(112),
+        });
+
+        let md = serialize_project_markdown(&project, &tasks);
+        assert!(
+            !md.contains("workspace_path"),
+            "workspace_path must NEVER be written into Markdown"
+        );
+        assert!(md.contains(&format!(
+            "  - [ ] Subtask one <!-- taskhud:id=bbbbbbbb-0000-0000-0000-000000000001,parent={parent_id},order=100 -->\n"
+        )));
+        assert!(md.contains("    > Sub line 1\n    > Sub line 2\n"));
+        assert!(md.contains(&format!(
+            "  - [x] Subtask done <!-- taskhud:id=bbbbbbbb-0000-0000-0000-000000000002,parent={parent_id},order=200 -->\n"
+        )));
+
+        let parsed = parse_project_markdown(&md).expect("parse subtasks markdown");
+        assert_eq!(parsed.tasks.len(), 5);
+        let sub1 = parsed
+            .tasks
+            .iter()
+            .find(|t| t.id == "bbbbbbbb-0000-0000-0000-000000000001")
+            .expect("sub1");
+        assert_eq!(sub1.parent_task_id.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(sub1.description, "Sub line 1\nSub line 2");
+        assert!(!sub1.is_done);
+        assert!(!sub1.is_pinned_next);
+
+        let sub2 = parsed
+            .tasks
+            .iter()
+            .find(|t| t.id == "bbbbbbbb-0000-0000-0000-000000000002")
+            .expect("sub2");
+        assert_eq!(sub2.parent_task_id.as_deref(), Some(parent_id.as_str()));
+        assert!(sub2.is_done);
     }
 }

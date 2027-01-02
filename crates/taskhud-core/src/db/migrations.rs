@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 
-pub const LATEST_VERSION: i32 = 3;
+pub const LATEST_VERSION: i32 = 4;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS projects (
@@ -70,6 +70,46 @@ CREATE TABLE IF NOT EXISTS obsidian_sync_state (
 
 CREATE INDEX IF NOT EXISTS idx_obsidian_sync_state_vault_file
     ON obsidian_sync_state(vault_dir, file_name);
+"#;
+
+const SCHEMA_V4_PROJECTS_WORKSPACE_SQL: &str = r#"
+ALTER TABLE projects
+    ADD COLUMN workspace_path TEXT DEFAULT NULL
+    CHECK (workspace_path IS NULL OR (length(trim(workspace_path)) > 0 AND length(workspace_path) <= 1024));
+"#;
+
+const SCHEMA_V4_TASKS_PARENT_SQL: &str = r#"
+ALTER TABLE tasks
+    ADD COLUMN parent_task_id TEXT DEFAULT NULL
+    REFERENCES tasks(id) ON DELETE CASCADE
+    CHECK (parent_task_id IS NULL OR (parent_task_id != id AND is_pinned_next = 0));
+"#;
+
+const SCHEMA_V4_TABLES_AND_INDEXES_SQL: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_projects_workspace_path
+    ON projects(workspace_path)
+    WHERE workspace_path IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_tasks_parent_task_id
+    ON tasks(parent_task_id)
+    WHERE parent_task_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS activity_logs (
+    id          TEXT PRIMARY KEY,
+    project_id  TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    task_id     TEXT DEFAULT NULL REFERENCES tasks(id) ON DELETE SET NULL,
+    event_type  TEXT NOT NULL CHECK (length(trim(event_type)) > 0),
+    source      TEXT NOT NULL CHECK (length(trim(source)) > 0),
+    summary     TEXT NOT NULL CHECK (length(trim(summary)) > 0),
+    created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_activity_logs_project_created
+    ON activity_logs(project_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_activity_logs_task_id
+    ON activity_logs(task_id)
+    WHERE task_id IS NOT NULL;
 "#;
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> AppResult<bool> {
@@ -137,6 +177,17 @@ pub fn run_migrations(conn: &mut Connection, db_path: Option<&Path>) -> AppResul
     if tx_ver < 3 {
         tx.execute_batch(SCHEMA_V3_SQL)?;
         tx.execute_batch("PRAGMA user_version = 3;")?;
+    }
+
+    if tx_ver < 4 {
+        if !table_has_column(&tx, "projects", "workspace_path")? {
+            tx.execute_batch(SCHEMA_V4_PROJECTS_WORKSPACE_SQL)?;
+        }
+        if !table_has_column(&tx, "tasks", "parent_task_id")? {
+            tx.execute_batch(SCHEMA_V4_TASKS_PARENT_SQL)?;
+        }
+        tx.execute_batch(SCHEMA_V4_TABLES_AND_INDEXES_SQL)?;
+        tx.execute_batch("PRAGMA user_version = 4;")?;
     }
 
     tx.commit()?;
@@ -223,7 +274,7 @@ mod tests {
         let ver: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("read user_version");
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
         assert_eq!(ver, LATEST_VERSION);
 
         let sync_table_exists: i64 = conn
@@ -449,7 +500,7 @@ mod tests {
             let ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("read user_version after migration");
-            assert_eq!(ver, 3);
+            assert_eq!(ver, 4);
             assert_eq!(ver, LATEST_VERSION);
 
             let sync_table_exists: i64 = conn
@@ -543,7 +594,7 @@ mod tests {
             let ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("read migrated user_version");
-            assert_eq!(ver, 3);
+            assert_eq!(ver, 4);
 
             // Existing v2 data + description preserved.
             let tasks =
@@ -598,10 +649,10 @@ mod tests {
                 "obsidian_sync_state row must survive project deletion"
             );
 
-            // Re-running migrations at v3 is a no-op and does not create .bak.3.
-            run_migrations(&mut conn, Some(&db_path)).expect("idempotent v3 rerun");
+            // Re-running migrations at v4 is a no-op and does not create .bak.4.
+            run_migrations(&mut conn, Some(&db_path)).expect("idempotent v4 rerun");
             assert!(
-                !temp_dir.join("taskhud.db.bak.3").exists(),
+                !temp_dir.join("taskhud.db.bak.4").exists(),
                 "No unnecessary backup should be created when already at LATEST_VERSION"
             );
         }
@@ -667,7 +718,7 @@ mod tests {
             let ver: i32 = conn
                 .query_row("PRAGMA user_version", [], |row| row.get(0))
                 .expect("read migrated user_version");
-            assert_eq!(ver, 3);
+            assert_eq!(ver, 4);
             assert_eq!(ver, LATEST_VERSION);
 
             let tasks =
@@ -704,6 +755,135 @@ mod tests {
             leftover_tmps.is_empty(),
             "Expected no leftover .tmp files, found: {leftover_tmps:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn migration_v3_to_v4_creates_bak3_and_enforces_schema_v4_constraints() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("taskhud_mig_v3_v4_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let db_path = temp_dir.join("taskhud.db");
+
+        {
+            let mut conn = Connection::open(&db_path).expect("open temp v3 db");
+            configure_connection(&conn).expect("configure v3 db");
+            conn.execute_batch(SCHEMA_V1_SQL).expect("v1");
+            conn.execute_batch(SCHEMA_V2_SQL).expect("v2");
+            conn.execute_batch(SCHEMA_V3_SQL).expect("v3");
+            conn.execute_batch("PRAGMA user_version = 3;")
+                .expect("set v3");
+
+            let now = 1_700_000_000_000i64;
+            conn.execute(
+                "INSERT INTO projects (id, name, color, status, context_note, sort_order, created_at, updated_at)
+                 VALUES ('p-v3', 'Legacy v3', '#F59E0B', 'active', 'ctx', 0, ?1, ?1)",
+                [now],
+            )
+            .expect("insert v3 project");
+            conn.execute(
+                "INSERT INTO tasks (id, project_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
+                 VALUES ('t-root', 'p-v3', 'Root task', 'notes', 0, 1, 100, ?1, ?1, NULL)",
+                [now],
+            )
+            .expect("insert v3 task");
+
+            run_migrations(&mut conn, Some(&db_path)).expect("run v3 -> v4 migration");
+
+            let expected_bak = temp_dir.join("taskhud.db.bak.3");
+            assert!(expected_bak.is_file(), "taskhud.db.bak.3 must exist");
+            let bak_conn = Connection::open(&expected_bak).expect("open bak.3");
+            let integrity: String = bak_conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .expect("integrity");
+            assert_eq!(integrity, "ok");
+            let bak_ver: i32 = bak_conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .expect("bak ver");
+            assert_eq!(bak_ver, 3);
+            drop(bak_conn);
+
+            assert!(table_has_column(&conn, "projects", "workspace_path").expect("col"));
+            assert!(table_has_column(&conn, "tasks", "parent_task_id").expect("col"));
+
+            // workspace_path CHECK rejects blank & >1024 chars.
+            assert!(conn
+                .execute(
+                    "UPDATE projects SET workspace_path = '   ' WHERE id = 'p-v3'",
+                    []
+                )
+                .is_err());
+            assert!(conn
+                .execute(
+                    "UPDATE projects SET workspace_path = ?1 WHERE id = 'p-v3'",
+                    params!["a".repeat(1025)]
+                )
+                .is_err());
+            conn.execute(
+                "UPDATE projects SET workspace_path = 'D:\\Projects\\TaskHUD' WHERE id = 'p-v3'",
+                [],
+            )
+            .expect("valid workspace_path");
+
+            // parent_task_id CHECK rejects self-ref and pinned subtask (`is_pinned_next = 1`).
+            assert!(conn
+                .execute(
+                    "INSERT INTO tasks (id, project_id, parent_task_id, title, is_done, is_pinned_next, sort_order, created_at, updated_at)
+                     VALUES ('t-self', 'p-v3', 't-self', 'Self', 0, 0, 200, ?1, ?1)",
+                    [now],
+                )
+                .is_err());
+            assert!(conn
+                .execute(
+                    "INSERT INTO tasks (id, project_id, parent_task_id, title, is_done, is_pinned_next, sort_order, created_at, updated_at)
+                     VALUES ('t-pin-sub', 'p-v3', 't-root', 'Pinned sub', 0, 1, 200, ?1, ?1)",
+                    [now],
+                )
+                .is_err());
+
+            // Valid subtask + activity_logs FK checks.
+            conn.execute(
+                "INSERT INTO tasks (id, project_id, parent_task_id, title, is_done, is_pinned_next, sort_order, created_at, updated_at)
+                 VALUES ('t-sub', 'p-v3', 't-root', 'Subtask 1', 0, 0, 200, ?1, ?1)",
+                [now],
+            )
+            .expect("valid subtask");
+            conn.execute(
+                "INSERT INTO activity_logs (id, project_id, task_id, event_type, source, summary, created_at)
+                 VALUES ('log-1', 'p-v3', 't-sub', 'note', 'cli', 'Worked on sub', ?1)",
+                [now],
+            )
+            .expect("valid activity log");
+
+            conn.execute("DELETE FROM tasks WHERE id = 't-root'", [])
+                .expect("delete parent");
+            let sub_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM tasks WHERE id = 't-sub'", [], |r| {
+                    r.get(0)
+                })
+                .expect("count sub");
+            assert_eq!(sub_count, 0, "ON DELETE CASCADE must remove child subtask");
+
+            let log_task_id: Option<String> = conn
+                .query_row(
+                    "SELECT task_id FROM activity_logs WHERE id = 'log-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("read log task_id");
+            assert_eq!(
+                log_task_id, None,
+                "activity_logs.task_id must become NULL on task delete"
+            );
+
+            conn.execute("DELETE FROM projects WHERE id = 'p-v3'", [])
+                .expect("delete project");
+            let log_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM activity_logs", [], |r| r.get(0))
+                .expect("count logs");
+            assert_eq!(log_count, 0);
+        }
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

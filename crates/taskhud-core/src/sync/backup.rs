@@ -1,6 +1,6 @@
 //! Manual JSON snapshot & Markdown folder export/import with strict pre-write validation (S7-T02).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -10,11 +10,11 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
-use crate::db::{now_ms, projects_repo, settings_repo, tasks_repo};
+use crate::db::{activity_repo, now_ms, projects_repo, settings_repo, tasks_repo};
 use crate::error::{AppError, AppResult};
 use crate::models::dto::{
     BackupSnapshotDto, ExportedProjectDto, ProjectSummaryDto, SyncReportDto, TaskDto,
-    BACKUP_SCHEMA_VERSION, HUD_OPACITY_MAX, HUD_OPACITY_MIN,
+    BACKUP_SCHEMA_VERSION, BACKUP_SCHEMA_VERSION_V1, HUD_OPACITY_MAX, HUD_OPACITY_MIN,
 };
 use crate::sync::markdown::{
     has_taskhud_frontmatter, parse_project_markdown, project_filename, serialize_project_markdown,
@@ -67,6 +67,12 @@ pub fn import_json_snapshot(conn: &mut Connection, json: &str) -> AppResult<Sync
         let valid_name = projects_repo::validate_project_name(&proj.name)?;
         let valid_color = projects_repo::validate_project_color(&proj.color)?;
         let valid_note = projects_repo::validate_context_note(&proj.context_note)?;
+        let valid_workspace = match proj.workspace_path.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(projects_repo::validate_and_normalize_workspace_path(raw)?)
+            }
+            _ => None,
+        };
         let updated_at = if proj.updated_at > 0 {
             proj.updated_at
         } else {
@@ -74,13 +80,14 @@ pub fn import_json_snapshot(conn: &mut Connection, json: &str) -> AppResult<Sync
         };
 
         tx.execute(
-            "INSERT INTO projects (id, name, color, status, context_note, sort_order, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+            "INSERT INTO projects (id, name, color, status, context_note, workspace_path, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
              ON CONFLICT(id) DO UPDATE SET
                  name = excluded.name,
                  color = excluded.color,
                  status = excluded.status,
                  context_note = excluded.context_note,
+                 workspace_path = COALESCE(excluded.workspace_path, projects.workspace_path),
                  sort_order = excluded.sort_order,
                  updated_at = excluded.updated_at",
             params![
@@ -89,6 +96,7 @@ pub fn import_json_snapshot(conn: &mut Connection, json: &str) -> AppResult<Sync
                 valid_color,
                 proj.status.as_str(),
                 valid_note,
+                valid_workspace,
                 proj.sort_order,
                 updated_at
             ],
@@ -101,9 +109,35 @@ pub fn import_json_snapshot(conn: &mut Connection, json: &str) -> AppResult<Sync
             params![proj.id.trim()],
         )?;
 
-        for task in &entry.tasks {
+        // Insert root tasks before subtasks so `PRAGMA foreign_keys = ON` always succeeds
+        // regardless of JSON array ordering.
+        let ordered_tasks: Vec<&TaskDto> = entry
+            .tasks
+            .iter()
+            .filter(|t| {
+                t.parent_task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            })
+            .chain(entry.tasks.iter().filter(|t| {
+                t.parent_task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some()
+            }))
+            .collect();
+
+        for task in ordered_tasks {
             let valid_title = tasks_repo::validate_task_title(&task.title)?;
             let valid_description = tasks_repo::validate_task_description(&task.description)?;
+            let parent_task_id = task
+                .parent_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let created_at = if task.created_at > 0 {
                 task.created_at
             } else {
@@ -115,7 +149,8 @@ pub fn import_json_snapshot(conn: &mut Connection, json: &str) -> AppResult<Sync
                 now
             };
             let is_done_int = i64::from(task.is_done);
-            let is_pinned_int = i64::from(!task.is_done && task.is_pinned_next);
+            let is_pinned_int =
+                i64::from(!task.is_done && task.is_pinned_next && parent_task_id.is_none());
             let completed_at = if task.is_done {
                 Some(task.completed_at.unwrap_or(task_updated_at))
             } else {
@@ -123,10 +158,11 @@ pub fn import_json_snapshot(conn: &mut Connection, json: &str) -> AppResult<Sync
             };
 
             tx.execute(
-                "INSERT INTO tasks (id, project_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "INSERT INTO tasks (id, project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT(id) DO UPDATE SET
                      project_id = excluded.project_id,
+                     parent_task_id = excluded.parent_task_id,
                      title = excluded.title,
                      description = excluded.description,
                      is_done = excluded.is_done,
@@ -137,6 +173,7 @@ pub fn import_json_snapshot(conn: &mut Connection, json: &str) -> AppResult<Sync
                 params![
                     task.id.trim(),
                     proj.id.trim(),
+                    parent_task_id,
                     valid_title,
                     valid_description,
                     is_done_int,
@@ -149,6 +186,43 @@ pub fn import_json_snapshot(conn: &mut Connection, json: &str) -> AppResult<Sync
             )?;
             tasks_count += 1;
         }
+    }
+
+    // Restore v2 activity logs atomically (idempotent upsert by id).
+    for entry in &snapshot.activity_logs {
+        let valid_event_type = activity_repo::validate_event_type(&entry.event_type)?;
+        let valid_source = activity_repo::validate_source(&entry.source)?;
+        let valid_summary = activity_repo::validate_summary(&entry.summary)?;
+        let task_id = entry
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let created_at = if entry.created_at > 0 {
+            entry.created_at
+        } else {
+            now
+        };
+        tx.execute(
+            "INSERT INTO activity_logs (id, project_id, task_id, event_type, source, summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 project_id = excluded.project_id,
+                 task_id = excluded.task_id,
+                 event_type = excluded.event_type,
+                 source = excluded.source,
+                 summary = excluded.summary,
+                 created_at = excluded.created_at",
+            params![
+                entry.id.trim(),
+                entry.project_id.trim(),
+                task_id,
+                valid_event_type,
+                valid_source,
+                valid_summary,
+                created_at,
+            ],
+        )?;
     }
 
     // Persist settings from snapshot safely.
@@ -417,6 +491,7 @@ pub struct MarkdownUpsertOptions<'a> {
 
 struct ExistingTaskRow {
     project_id: String,
+    parent_task_id: Option<String>,
     title: String,
     description: String,
     is_done: bool,
@@ -427,6 +502,7 @@ struct ExistingTaskRow {
 
 struct ResolvedIncomingTask {
     id: String,
+    parent_task_id: Option<String>,
     title: String,
     description: String,
     is_done: bool,
@@ -504,36 +580,40 @@ pub fn upsert_parsed_markdown_project_tx_with_options(
         ids
     };
 
-    // Pre-validate all incoming tasks and apply cross-project duplicate task ID protection
-    // before mutating SQLite.
+    // Pre-validate all incoming tasks (roots first, then subtasks) and apply cross-project
+    // duplicate task ID protection before mutating SQLite.
+    let ordered_incoming: Vec<&crate::sync::markdown::ParsedMarkdownTask> = parsed
+        .tasks
+        .iter()
+        .filter(|t| t.parent_task_id.is_none())
+        .chain(parsed.tasks.iter().filter(|t| t.parent_task_id.is_some()))
+        .collect();
+
     let mut effective_incoming_ids: HashSet<String> = HashSet::with_capacity(parsed.tasks.len());
+    let mut id_remap: HashMap<String, String> = HashMap::new();
+    let mut resolved_root_ids: HashSet<String> = HashSet::new();
     let mut resolved_tasks: Vec<ResolvedIncomingTask> = Vec::with_capacity(parsed.tasks.len());
     let mut assigned_pin = false;
 
-    for task in &parsed.tasks {
+    for task in ordered_incoming {
         let valid_title = tasks_repo::validate_task_title(&task.title)?;
         let valid_description = tasks_repo::validate_task_description(&task.description)?;
-        let effective_is_pinned = if !task.is_done && task.is_pinned_next && !assigned_pin {
-            assigned_pin = true;
-            true
-        } else {
-            false
-        };
 
         let existing_row: Option<ExistingTaskRow> = tx
             .query_row(
-                "SELECT project_id, title, description, is_done, is_pinned_next, sort_order, completed_at
+                "SELECT project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order, completed_at
                  FROM tasks WHERE id = ?1",
                 params![task.id],
                 |row| {
                     Ok(ExistingTaskRow {
                         project_id: row.get(0)?,
-                        title: row.get(1)?,
-                        description: row.get(2)?,
-                        is_done: row.get::<_, i64>(3)? != 0,
-                        is_pinned_next: row.get::<_, i64>(4)? != 0,
-                        sort_order: row.get(5)?,
-                        completed_at: row.get(6)?,
+                        parent_task_id: row.get(1)?,
+                        title: row.get(2)?,
+                        description: row.get(3)?,
+                        is_done: row.get::<_, i64>(4)? != 0,
+                        is_pinned_next: row.get::<_, i64>(5)? != 0,
+                        sort_order: row.get(6)?,
+                        completed_at: row.get(7)?,
                     })
                 },
             )
@@ -552,14 +632,40 @@ pub fn upsert_parsed_markdown_project_tx_with_options(
                 while effective_incoming_ids.contains(&fresh_id) {
                     fresh_id = Uuid::new_v4().to_string();
                 }
+                id_remap.insert(task.id.clone(), fresh_id.clone());
                 (fresh_id, None)
             } else {
                 (task.id.clone(), existing_row)
             };
 
+        let resolved_parent_id = task.parent_task_id.as_ref().and_then(|raw_pid| {
+            let mapped = id_remap.get(raw_pid).unwrap_or(raw_pid);
+            if resolved_root_ids.contains(mapped) && mapped != &effective_id {
+                Some(mapped.clone())
+            } else {
+                None
+            }
+        });
+
+        if resolved_parent_id.is_none() {
+            resolved_root_ids.insert(effective_id.clone());
+        }
+
+        let effective_is_pinned = if !task.is_done
+            && resolved_parent_id.is_none()
+            && task.is_pinned_next
+            && !assigned_pin
+        {
+            assigned_pin = true;
+            true
+        } else {
+            false
+        };
+
         effective_incoming_ids.insert(effective_id.clone());
         resolved_tasks.push(ResolvedIncomingTask {
             id: effective_id,
+            parent_task_id: resolved_parent_id,
             title: valid_title,
             description: valid_description,
             is_done: task.is_done,
@@ -682,7 +788,8 @@ pub fn upsert_parsed_markdown_project_tx_with_options(
             Some(existing) => {
                 // Skip `UPDATE tasks` when all synced fields are unchanged to avoid gratuitous
                 // `updated_at` bumps.
-                if existing.title == task.title
+                if existing.parent_task_id == task.parent_task_id
+                    && existing.title == task.title
                     && existing.description == task.description
                     && existing.is_done == task.is_done
                     && existing.is_pinned_next == task.is_pinned_next
@@ -699,10 +806,11 @@ pub fn upsert_parsed_markdown_project_tx_with_options(
 
                 tx.execute(
                     "UPDATE tasks
-                     SET title = ?1, description = ?2, is_done = ?3, is_pinned_next = ?4,
-                         sort_order = ?5, updated_at = ?6, completed_at = ?7
-                     WHERE id = ?8",
+                     SET parent_task_id = ?1, title = ?2, description = ?3, is_done = ?4, is_pinned_next = ?5,
+                         sort_order = ?6, updated_at = ?7, completed_at = ?8
+                     WHERE id = ?9",
                     params![
+                        task.parent_task_id,
                         task.title,
                         task.description,
                         is_done_int,
@@ -718,11 +826,12 @@ pub fn upsert_parsed_markdown_project_tx_with_options(
             None => {
                 let completed_at = if task.is_done { Some(now) } else { None };
                 tx.execute(
-                    "INSERT INTO tasks (id, project_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
+                    "INSERT INTO tasks (id, project_id, parent_task_id, title, description, is_done, is_pinned_next, sort_order, created_at, updated_at, completed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
                     params![
                         task.id,
                         parsed.id,
+                        task.parent_task_id,
                         task.title,
                         task.description,
                         is_done_int,
@@ -763,6 +872,7 @@ fn build_backup_snapshot(conn: &Connection) -> AppResult<BackupSnapshotDto> {
         let tasks = tasks_repo::list_tasks_for_project(&tx, &project.id)?;
         projects.push(ExportedProjectDto { project, tasks });
     }
+    let activity_logs = activity_repo::list_all_activity_logs(&tx)?;
     tx.commit()?;
 
     Ok(BackupSnapshotDto {
@@ -770,14 +880,17 @@ fn build_backup_snapshot(conn: &Connection) -> AppResult<BackupSnapshotDto> {
         exported_at: now_ms(),
         settings,
         projects,
+        activity_logs,
     })
 }
 
 fn validate_backup_snapshot(snapshot: &BackupSnapshotDto) -> AppResult<()> {
-    if snapshot.schema_version != BACKUP_SCHEMA_VERSION {
+    if snapshot.schema_version != BACKUP_SCHEMA_VERSION
+        && snapshot.schema_version != BACKUP_SCHEMA_VERSION_V1
+    {
         return Err(AppError::ValidationError(format!(
-            "Unsupported backup schemaVersion {}; expected {}",
-            snapshot.schema_version, BACKUP_SCHEMA_VERSION
+            "Unsupported backup schemaVersion {}; expected {} or {}",
+            snapshot.schema_version, BACKUP_SCHEMA_VERSION_V1, BACKUP_SCHEMA_VERSION
         )));
     }
 
@@ -839,7 +952,14 @@ fn validate_backup_snapshot(snapshot: &BackupSnapshotDto) -> AppResult<()> {
         projects_repo::validate_project_name(&proj.name)?;
         projects_repo::validate_project_color(&proj.color)?;
         projects_repo::validate_context_note(&proj.context_note)?;
+        if let Some(ws) = proj.workspace_path.as_deref() {
+            if !ws.trim().is_empty() {
+                projects_repo::validate_and_normalize_workspace_path(ws)?;
+            }
+        }
 
+        let mut project_task_parents: HashMap<&str, Option<&str>> =
+            HashMap::with_capacity(entry.tasks.len());
         let mut open_pinned_count: usize = 0;
         for task in &entry.tasks {
             let task_id = task.id.trim();
@@ -863,6 +983,25 @@ fn validate_backup_snapshot(snapshot: &BackupSnapshotDto) -> AppResult<()> {
             tasks_repo::validate_task_title(&task.title)?;
             tasks_repo::validate_task_description(&task.description)?;
 
+            let parent_id = task
+                .parent_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(pid) = parent_id {
+                if pid == task_id {
+                    return Err(AppError::ValidationError(format!(
+                        "Task '{task_id}' in project '{proj_id}' cannot reference itself as parentTaskId"
+                    )));
+                }
+                if task.is_pinned_next {
+                    return Err(AppError::ValidationError(format!(
+                        "Subtask '{task_id}' in project '{proj_id}' cannot be pinned as Next Action"
+                    )));
+                }
+            }
+            project_task_parents.insert(task_id, parent_id);
+
             if task.is_done && task.is_pinned_next {
                 return Err(AppError::ValidationError(format!(
                     "Completed task '{task_id}' in project '{proj_id}' cannot be pinned as Next Action"
@@ -873,12 +1012,67 @@ fn validate_backup_snapshot(snapshot: &BackupSnapshotDto) -> AppResult<()> {
             }
         }
 
+        // Verify every subtask parent exists in the same project and is a root task (max 1 level).
+        for (&task_id, &parent_opt) in &project_task_parents {
+            if let Some(pid) = parent_opt {
+                match project_task_parents.get(pid) {
+                    None => {
+                        return Err(AppError::ValidationError(format!(
+                            "Subtask '{task_id}' in project '{proj_id}' references missing parentTaskId '{pid}'"
+                        )));
+                    }
+                    Some(Some(_)) => {
+                        return Err(AppError::ValidationError(format!(
+                            "Subtask '{task_id}' in project '{proj_id}' exceeds max 1-level depth (parent '{pid}' is itself a subtask)"
+                        )));
+                    }
+                    Some(None) => {}
+                }
+            }
+        }
+
         if open_pinned_count > 1 {
             return Err(AppError::ValidationError(format!(
                 "Project '{}' has {open_pinned_count} pinned open tasks (at most 1 allowed)",
                 proj.name
             )));
         }
+    }
+
+    let mut seen_log_ids: HashSet<&str> = HashSet::with_capacity(snapshot.activity_logs.len());
+    for log in &snapshot.activity_logs {
+        let log_id = log.id.trim();
+        if log_id.is_empty() {
+            return Err(AppError::ValidationError(
+                "Backup snapshot contains an activity log with an empty id".to_string(),
+            ));
+        }
+        if !seen_log_ids.insert(log_id) {
+            return Err(AppError::ValidationError(format!(
+                "Backup snapshot contains duplicate activity log id '{log_id}'"
+            )));
+        }
+        let log_proj_id = log.project_id.trim();
+        if !seen_project_ids.contains(log_proj_id) {
+            return Err(AppError::ValidationError(format!(
+                "Activity log '{log_id}' references unknown projectId '{log_proj_id}'"
+            )));
+        }
+        if let Some(tid) = log
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !seen_task_ids.contains(tid) {
+                return Err(AppError::ValidationError(format!(
+                    "Activity log '{log_id}' references unknown taskId '{tid}'"
+                )));
+            }
+        }
+        activity_repo::validate_event_type(&log.event_type)?;
+        activity_repo::validate_source(&log.source)?;
+        activity_repo::validate_summary(&log.summary)?;
     }
 
     Ok(())
@@ -1544,6 +1738,7 @@ mod tests {
             tasks: vec![
                 ParsedMarkdownTask {
                     id: t1.id.clone(),
+                    parent_task_id: None,
                     title: "Keep unchanged".to_string(),
                     description: String::new(),
                     is_done: false,
@@ -1552,6 +1747,7 @@ mod tests {
                 },
                 ParsedMarkdownTask {
                     id: "t4-from-obsidian".to_string(),
+                    parent_task_id: None,
                     title: "Added in Obsidian".to_string(),
                     description: String::new(),
                     is_done: false,
@@ -1614,6 +1810,7 @@ mod tests {
             tasks: vec![
                 ParsedMarkdownTask {
                     id: task_b.id.clone(),
+                    parent_task_id: None,
                     title: "Owned by B".to_string(),
                     description: String::new(),
                     is_done: false,
@@ -1622,6 +1819,7 @@ mod tests {
                 },
                 ParsedMarkdownTask {
                     id: task_a.id.clone(),
+                    parent_task_id: None,
                     title: "Copied from A into B".to_string(),
                     description: "Duplicated in Obsidian".to_string(),
                     is_done: false,
@@ -1692,6 +1890,101 @@ mod tests {
         assert_eq!(
             fresh_settings.obsidian_vault_dir.as_deref(),
             Some("D:\\SourceMachine\\Vault")
+        );
+    }
+
+    #[test]
+    fn json_backup_v2_round_trips_subtasks_workspace_logs_and_accepts_v1() {
+        let mut src_conn = open_test_db();
+        let proj = projects_repo::create_project_with_workspace(
+            &mut src_conn,
+            "v1.6 Repo",
+            "#F59E0B",
+            Some(r"D:\Projects\TaskHUD"),
+        )
+        .expect("create bound project");
+        let parent = tasks_repo::create_task_with_options(
+            &mut src_conn,
+            &proj.id,
+            "Epic",
+            Some("Parent notes"),
+            true,
+        )
+        .expect("parent");
+        let subs = tasks_repo::break_down_task(
+            &mut src_conn,
+            &parent.id,
+            &[tasks_repo::SubtaskInput {
+                title: "Child A".to_string(),
+                description: Some("Child notes".to_string()),
+            }],
+            Some("claude-code"),
+        )
+        .expect("break down");
+
+        let json_v2 = export_json_snapshot(&src_conn).expect("export v2");
+        let mut snapshot: BackupSnapshotDto = serde_json::from_str(&json_v2).expect("parse v2");
+        assert_eq!(snapshot.schema_version, BACKUP_SCHEMA_VERSION);
+        assert_eq!(snapshot.activity_logs.len(), 1);
+        // Reverse tasks so child precedes parent in JSON array -> import must still succeed under FK ON.
+        snapshot.projects[0].tasks.reverse();
+        let reversed_json = serde_json::to_string(&snapshot).expect("serialize reversed");
+
+        let mut dst_conn = open_test_db();
+        let report = import_json_snapshot(&mut dst_conn, &reversed_json).expect("import v2");
+        assert_eq!(report.projects_count, 1);
+        assert_eq!(report.tasks_count, 2);
+
+        let restored_proj = projects_repo::get_project_summary(&dst_conn, &proj.id).expect("proj");
+        assert_eq!(
+            restored_proj.workspace_path.as_deref(),
+            Some(r"D:\Projects\TaskHUD")
+        );
+        let restored_subs = tasks_repo::list_subtasks_for_parent(&dst_conn, &parent.id).expect("s");
+        assert_eq!(restored_subs.len(), 1);
+        assert_eq!(restored_subs[0].id, subs[0].id);
+
+        let restored_logs =
+            activity_repo::list_activity_logs(&dst_conn, &proj.id, 10, None).expect("logs");
+        assert_eq!(restored_logs.len(), 1);
+        assert_eq!(restored_logs[0].source, "claude-code");
+
+        // Backward-compatibility: v1 JSON snapshot (without workspacePath/parentTaskId/activityLogs) imports cleanly.
+        let mut v1_val: serde_json::Value = serde_json::from_str(&json_v2).expect("val");
+        v1_val["schemaVersion"] = serde_json::json!(1);
+        v1_val.as_object_mut().unwrap().remove("activityLogs");
+        v1_val["projects"][0]["project"]
+            .as_object_mut()
+            .unwrap()
+            .remove("workspacePath");
+        v1_val["projects"][0]["tasks"] = serde_json::json!([v1_val["projects"][0]["tasks"][0]]);
+        v1_val["projects"][0]["tasks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("parentTaskId");
+        let mut v1_dst = open_test_db();
+        import_json_snapshot(&mut v1_dst, &v1_val.to_string()).expect("import v1 compat");
+
+        // Unknown schemaVersion 99 rejected.
+        v1_val["schemaVersion"] = serde_json::json!(99);
+        assert!(matches!(
+            import_json_snapshot(&mut v1_dst, &v1_val.to_string()),
+            Err(AppError::ValidationError(_))
+        ));
+
+        // Importing Markdown MUST NEVER wipe an existing bound project's workspace_path!
+        let md = serialize_project_markdown(
+            &restored_proj,
+            &tasks_repo::list_tasks_for_project(&dst_conn, &proj.id).expect("tasks"),
+        );
+        assert!(!md.contains("workspace_path"));
+        let parsed = parse_project_markdown(&md).expect("parse md");
+        upsert_parsed_markdown_project(&mut dst_conn, &parsed).expect("upsert md");
+        let after_md = projects_repo::get_project_summary(&dst_conn, &proj.id).expect("after md");
+        assert_eq!(
+            after_md.workspace_path.as_deref(),
+            Some(r"D:\Projects\TaskHUD"),
+            "Markdown import must preserve DB workspace_path"
         );
     }
 }

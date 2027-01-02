@@ -25,6 +25,10 @@ pub const HUD_OPACITY_MAX: f64 = 1.00;
 pub const HUD_OPACITY_DEFAULT: f64 = 0.92;
 
 pub const TASK_DESCRIPTION_MAX_CHARS: usize = 4000;
+pub const WORKSPACE_PATH_MAX_CHARS: usize = 1024;
+pub const ACTIVITY_EVENT_TYPE_MAX_CHARS: usize = 64;
+pub const ACTIVITY_SOURCE_MAX_CHARS: usize = 64;
+pub const ACTIVITY_SUMMARY_MAX_CHARS: usize = 500;
 
 pub const DEFAULT_HOTKEY_TOGGLE: &str = "Ctrl+Alt+H";
 pub const DEFAULT_HOTKEY_SWITCHER: &str = "Ctrl+Alt+Space";
@@ -122,6 +126,8 @@ impl TryFrom<&str> for HudMode {
 pub struct TaskDto {
     pub id: String,
     pub project_id: String,
+    #[serde(default)]
+    pub parent_task_id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub description: String,
@@ -141,6 +147,8 @@ pub struct ProjectSummaryDto {
     pub color: String,
     pub status: ProjectStatus,
     pub context_note: String,
+    #[serde(default)]
+    pub workspace_path: Option<String>,
     pub sort_order: i64,
     pub open_task_count: i64,
     pub done_task_count: i64,
@@ -161,6 +169,23 @@ pub struct ProjectDetailUpdateDto {
     pub project: ProjectSummaryDto,
     pub tasks: Vec<TaskDto>,
     pub previous_was_pinned: bool,
+    #[serde(default)]
+    pub auto_completed_parent_id: Option<String>,
+    #[serde(default)]
+    pub parent_previous_was_pinned: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityLogDto {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub event_type: String,
+    pub source: String,
+    pub summary: String,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,7 +209,8 @@ pub struct HotkeysDto {
     pub hotkey_ghost: String,
 }
 
-pub const BACKUP_SCHEMA_VERSION: u32 = 1;
+pub const BACKUP_SCHEMA_VERSION_V1: u32 = 1;
+pub const BACKUP_SCHEMA_VERSION: u32 = 2;
 
 fn default_show_in_taskbar() -> bool {
     true
@@ -253,6 +279,8 @@ pub struct BackupSnapshotDto {
     pub exported_at: i64,
     pub settings: HudSettingsDto,
     pub projects: Vec<ExportedProjectDto>,
+    #[serde(default)]
+    pub activity_logs: Vec<ActivityLogDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
