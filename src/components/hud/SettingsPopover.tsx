@@ -226,6 +226,7 @@ export function SettingsPopover({
           isMirrorEnabled={backupSyncState.isMirrorEnabled}
           syncedFilesCount={backupSyncState.syncedFilesCount}
           lastSyncedLabel={backupSyncState.lastSyncedLabel}
+          lastMirrorError={backupSyncState.lastMirrorError}
           vaultInput={backupSyncState.vaultInput}
           mirrorAction={backupSyncState.mirrorAction}
           isMirrorBusy={backupSyncState.isMirrorBusy}

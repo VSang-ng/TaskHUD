@@ -1087,4 +1087,168 @@ describe('useHudStore', () => {
       'log-1',
     ]);
   });
+
+  it('window/settings toggles (setGhostMode, setOpacity, setShowInTaskbar, setAutostart, setAlwaysOnTop) ignore stale out-of-order IPC responses and errors', async () => {
+    // 1. setGhostMode: stale response & stale error ignored
+    let resolveGhost1!: (value: boolean) => void;
+    const ghost1 = new Promise<boolean>((resolve) => {
+      resolveGhost1 = resolve;
+    });
+    vi.mocked(ipc.windowSetGhostMode)
+      .mockReturnValueOnce(ghost1)
+      .mockResolvedValueOnce(false);
+
+    const g1 = useHudStore.getState().setGhostMode(true);
+    const g2 = useHudStore.getState().setGhostMode(false);
+    await g2;
+    expect(useHudStore.getState().settings.ghostMode).toBe(false);
+
+    resolveGhost1(true);
+    await g1;
+    expect(useHudStore.getState().settings.ghostMode).toBe(false);
+    expect(useHudStore.getState().error).toBeNull();
+
+    // 2. setOpacity: stale response & stale error ignored, preserving latest --hud-alpha
+    let resolveOpacity1!: (value: number) => void;
+    const opacity1 = new Promise<number>((resolve) => {
+      resolveOpacity1 = resolve;
+    });
+    vi.mocked(ipc.settingsUpdateOpacity)
+      .mockReturnValueOnce(opacity1)
+      .mockResolvedValueOnce(0.62);
+
+    const o1 = useHudStore.getState().setOpacity(0.95);
+    const o2 = useHudStore.getState().setOpacity(0.62);
+    await o2;
+    expect(useHudStore.getState().settings.opacity).toBe(0.62);
+    expect(document.documentElement.style.getPropertyValue('--hud-alpha')).toBe(
+      '0.62',
+    );
+
+    resolveOpacity1(0.95);
+    await o1;
+    expect(useHudStore.getState().settings.opacity).toBe(0.62);
+    expect(document.documentElement.style.getPropertyValue('--hud-alpha')).toBe(
+      '0.62',
+    );
+
+    // 3. setShowInTaskbar: stale rejection ignored after newer toggle succeeds
+    let rejectTaskbar1!: (reason?: unknown) => void;
+    const taskbar1 = new Promise<boolean>((_resolve, reject) => {
+      rejectTaskbar1 = reject;
+    });
+    vi.mocked(ipc.windowSetShowInTaskbar)
+      .mockReturnValueOnce(taskbar1)
+      .mockResolvedValueOnce(true);
+
+    const tb1 = useHudStore.getState().setShowInTaskbar(false);
+    const tb2 = useHudStore.getState().setShowInTaskbar(true);
+    await tb2;
+    expect(useHudStore.getState().settings.showInTaskbar).toBe(true);
+
+    rejectTaskbar1(
+      new IpcError({ code: 'WINDOW_ERROR', message: 'Stale taskbar error' }),
+    );
+    await tb1;
+    expect(useHudStore.getState().settings.showInTaskbar).toBe(true);
+    expect(useHudStore.getState().error).toBeNull();
+
+    // 4. setAutostart: stale response ignored after newer toggle succeeds
+    let resolveAuto1!: (value: boolean) => void;
+    const auto1 = new Promise<boolean>((resolve) => {
+      resolveAuto1 = resolve;
+    });
+    vi.mocked(ipc.settingsSetAutostart)
+      .mockReturnValueOnce(auto1)
+      .mockResolvedValueOnce(false);
+
+    const a1 = useHudStore.getState().setAutostart(true);
+    const a2 = useHudStore.getState().setAutostart(false);
+    await a2;
+    expect(useHudStore.getState().settings.autostartEnabled).toBe(false);
+
+    resolveAuto1(true);
+    await a1;
+    expect(useHudStore.getState().settings.autostartEnabled).toBe(false);
+    expect(useHudStore.getState().error).toBeNull();
+
+    // 5. setAlwaysOnTop: stale response invalidated by syncAlwaysOnTopFromEvent
+    let resolveAot1!: (value: boolean) => void;
+    const aot1 = new Promise<boolean>((resolve) => {
+      resolveAot1 = resolve;
+    });
+    vi.mocked(ipc.windowSetAlwaysOnTop).mockReturnValueOnce(aot1);
+
+    const aotPromise = useHudStore.getState().setAlwaysOnTop(false);
+    useHudStore.getState().syncAlwaysOnTopFromEvent(true);
+    resolveAot1(false);
+    await aotPromise;
+    expect(useHudStore.getState().settings.alwaysOnTop).toBe(true);
+  });
+
+  it('undoLastComplete() restores full auto-complete undoToast on IPC rejection or null result', async () => {
+    vi.useFakeTimers();
+
+    const parent = makeTask({
+      id: 'parent-1',
+      title: 'Parent Epic',
+      isDone: true,
+    });
+    const sub = makeTask({
+      id: 'sub-1',
+      parentTaskId: 'parent-1',
+      title: 'Final subtask',
+      isDone: true,
+    });
+
+    useHudStore.setState({
+      settings: makeSettings({ activeProjectId: 'proj-1' }),
+      projects: [makeProject({ openTaskCount: 0, doneTaskCount: 2 })],
+      activeTasks: [parent, sub],
+      undoToast: {
+        projectId: 'proj-1',
+        taskId: 'sub-1',
+        title: 'Final subtask',
+        previousWasPinned: false,
+        autoCompletedParentId: 'parent-1',
+        autoCompletedParentTitle: 'Parent Epic',
+        parentPreviousWasPinned: true,
+        expiresAt: Date.now() + HUD_TIMINGS.UNDO_DURATION_MS,
+      },
+    });
+
+    // Null IPC return restores toast and surfaces error for retry
+    vi.mocked(ipc.taskUndoAutoComplete).mockResolvedValueOnce(
+      null as unknown as Awaited<ReturnType<typeof ipc.taskUndoAutoComplete>>,
+    );
+
+    await useHudStore.getState().undoLastComplete();
+
+    const restoredAfterNull = useHudStore.getState();
+    expect(restoredAfterNull.undoToast).not.toBeNull();
+    expect(restoredAfterNull.undoToast?.taskId).toBe('sub-1');
+    expect(restoredAfterNull.undoToast?.autoCompletedParentId).toBe('parent-1');
+    expect(restoredAfterNull.undoToast?.autoCompletedParentTitle).toBe(
+      'Parent Epic',
+    );
+    expect(restoredAfterNull.undoToast?.parentPreviousWasPinned).toBe(true);
+    expect(restoredAfterNull.error?.message).toContain(
+      'Failed to undo task completion',
+    );
+
+    // Retry rejects with IpcError -> restores toast again
+    vi.mocked(ipc.taskUndoAutoComplete).mockRejectedValueOnce(
+      new IpcError({ code: 'DB_ERROR', message: 'Database locked' }),
+    );
+    await useHudStore.getState().undoLastComplete();
+
+    const restoredAfterReject = useHudStore.getState();
+    expect(restoredAfterReject.undoToast?.autoCompletedParentId).toBe(
+      'parent-1',
+    );
+    expect(restoredAfterReject.error).toEqual({
+      code: 'DB_ERROR',
+      message: 'Database locked',
+    });
+  });
 });

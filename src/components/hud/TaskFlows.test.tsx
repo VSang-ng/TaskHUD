@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_HOTKEYS, HUD_TIMINGS } from '../../lib/constants';
@@ -240,6 +240,66 @@ describe('UndoToast', () => {
 
     fireEvent.keyDown(document.body, { key: 'z', ctrlKey: true });
     expect(onUndo).toHaveBeenCalledTimes(1);
+  });
+
+  it('resets auto-dismiss timer cleanly when toast expiresAt changes without resetting on title/callback updates', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+
+    const onUndo = vi.fn();
+    const onDismiss = vi.fn();
+    const firstToast: UndoToastState = {
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      title: 'Original title',
+      previousWasPinned: false,
+      expiresAt: Date.now() + HUD_TIMINGS.UNDO_DURATION_MS,
+    };
+
+    const { rerender } = render(
+      <UndoToast toast={firstToast} onUndo={onUndo} onDismiss={onDismiss} />,
+    );
+
+    // Advance 2500ms; editing the title with a fresh onDismiss closure must NOT reset countdown
+    act(() => {
+      vi.advanceTimersByTime(2500);
+    });
+    const onDismissUpdated = vi.fn();
+    rerender(
+      <UndoToast
+        toast={{ ...firstToast, title: 'Renamed title' }}
+        onUndo={onUndo}
+        onDismiss={onDismissUpdated}
+      />,
+    );
+
+    // Replacing the toast with a new expiresAt (even for the same taskId) MUST reset the timer
+    const refreshedToast: UndoToastState = {
+      ...firstToast,
+      title: 'Retried task',
+      expiresAt: Date.now() + HUD_TIMINGS.UNDO_DURATION_MS,
+    };
+    rerender(
+      <UndoToast
+        toast={refreshedToast}
+        onUndo={onUndo}
+        onDismiss={onDismissUpdated}
+      />,
+    );
+
+    // Passing the original 4000ms mark (1500ms later) must NOT fire early
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(onDismissUpdated).not.toHaveBeenCalled();
+
+    // Advancing the remaining 2000ms fires the refreshed timer exactly once
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(onDismiss).not.toHaveBeenCalled();
+    expect(onDismissUpdated).toHaveBeenCalledTimes(1);
   });
 });
 

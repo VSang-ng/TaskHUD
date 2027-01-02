@@ -1,5 +1,5 @@
 import { Check, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { HUD_TIMINGS } from '../../lib/constants';
 import type { UndoToastState } from '../../types/hud';
 
@@ -13,13 +13,24 @@ export function UndoToast({ toast, onUndo, onDismiss }: UndoToastProps) {
   const [barScale, setBarScale] = useState<number>(1);
   const [remainingMs, setRemainingMs] = useState<number>(HUD_TIMINGS.UNDO_DURATION_MS);
   const [isAnimating, setIsAnimating] = useState<boolean>(false);
+  const onDismissRef = useRef(onDismiss);
+  const onUndoRef = useRef(onUndo);
+
+  useEffect(() => {
+    onDismissRef.current = onDismiss;
+  }, [onDismiss]);
+
+  useEffect(() => {
+    onUndoRef.current = onUndo;
+  }, [onUndo]);
 
   const toastExpiresAt = toast?.expiresAt ?? null;
   const toastTaskId = toast?.taskId ?? null;
   const hasToast = toast !== null;
 
   // Drive smooth CSS countdown progress bar + auto-dismiss timeout (zero setInterval polling).
-  // Keyed on taskId + expiresAt so editing a task's title never resets the 4s countdown.
+  // Keyed strictly on taskId + expiresAt so editing a task's title or changing callback identity
+  // never resets the 4s countdown, while replacing a toast with a new expiresAt always does.
   useEffect(() => {
     if (toastTaskId === null || toastExpiresAt === null) return;
 
@@ -40,7 +51,7 @@ export function UndoToast({ toast, onUndo, onDismiss }: UndoToastProps) {
     });
 
     const dismissTimer = setTimeout(() => {
-      onDismiss();
+      onDismissRef.current();
     }, msLeft);
 
     return () => {
@@ -50,7 +61,7 @@ export function UndoToast({ toast, onUndo, onDismiss }: UndoToastProps) {
       }
       clearTimeout(dismissTimer);
     };
-  }, [toastTaskId, toastExpiresAt, onDismiss]);
+  }, [toastTaskId, toastExpiresAt]);
 
   // Support Ctrl+Z undo while toast is visible (unless user is typing in an input/textarea).
   useEffect(() => {
@@ -70,12 +81,12 @@ export function UndoToast({ toast, onUndo, onDismiss }: UndoToastProps) {
       }
 
       e.preventDefault();
-      onUndo();
+      onUndoRef.current();
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [hasToast, onUndo]);
+  }, [hasToast]);
 
   if (!toast) {
     return null;

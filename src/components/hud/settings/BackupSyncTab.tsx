@@ -14,6 +14,7 @@ export interface BackupSyncTabProps {
   isMirrorEnabled: boolean;
   syncedFilesCount: number;
   lastSyncedLabel: string | null;
+  lastMirrorError?: string | null;
   vaultInput: string;
   mirrorAction: 'save' | 'sync' | 'disable' | null;
   isMirrorBusy: boolean;
@@ -35,6 +36,7 @@ export function BackupSyncTab({
   isMirrorEnabled,
   syncedFilesCount,
   lastSyncedLabel,
+  lastMirrorError = null,
   vaultInput,
   mirrorAction,
   isMirrorBusy,
@@ -51,6 +53,8 @@ export function BackupSyncTab({
   onManualBackup,
   resolveFeedbackError,
 }: BackupSyncTabProps) {
+  const trimmedLastMirrorError = lastMirrorError?.trim() || null;
+
   return (
     <div
       role="tabpanel"
@@ -156,8 +160,8 @@ export function BackupSyncTab({
           </button>
         </div>
 
-        {mirrorFeedback &&
-          (mirrorFeedback.kind === 'success' ? (
+        {mirrorFeedback ? (
+          mirrorFeedback.kind === 'success' ? (
             <div
               role="status"
               className="flex items-center gap-1.5 rounded-[5px] border border-[rgba(16,185,129,0.28)] bg-[rgba(16,185,129,0.10)] px-2 py-1 text-[10.5px] text-[#6ee7b7]"
@@ -183,7 +187,21 @@ export function BackupSyncTab({
                 {resolveFeedbackError(mirrorFeedback)}
               </span>
             </div>
-          ))}
+          )
+        ) : trimmedLastMirrorError ? (
+          <div
+            role="alert"
+            className="flex items-start gap-1.5 rounded-[5px] border border-[rgba(252,165,165,0.34)] bg-[rgba(239,68,68,0.12)] px-2 py-1.5 text-[10.5px] leading-[1.35] text-[#fecaca]"
+          >
+            <AlertCircle
+              className="mt-0.5 h-3 w-3 shrink-0 text-[var(--danger)]"
+              strokeWidth={2}
+            />
+            <span className="min-w-0 flex-1 break-words">
+              {trimmedLastMirrorError}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       <div className="h-px bg-[var(--hud-border-subtle)]" />

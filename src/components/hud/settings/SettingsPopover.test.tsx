@@ -308,4 +308,57 @@ describe('SettingsPopover modular tabs', () => {
       );
     });
   });
+
+  it('surfaces obsidianSyncStatus.lastError as a role="alert" banner when no inline mirrorFeedback is active', async () => {
+    const statusWithError: ObsidianSyncStatusDto = {
+      enabled: true,
+      vaultDir: 'D:\\Obsidian\\TaskHUD',
+      lastSyncedAt: 1700000000000,
+      syncedFiles: 2,
+      lastError: 'Permission denied writing TaskHUD.md',
+    };
+    const recoveredStatus: ObsidianSyncStatusDto = {
+      enabled: true,
+      vaultDir: 'D:\\Obsidian\\TaskHUD',
+      lastSyncedAt: 1700000005000,
+      syncedFiles: 2,
+      lastError: null,
+    };
+    const onTriggerObsidianSync = vi.fn().mockResolvedValue(recoveredStatus);
+
+    const { rerender } = render(
+      <SettingsPopover
+        {...createProps({
+          obsidianVaultDir: statusWithError.vaultDir,
+          obsidianSyncStatus: statusWithError,
+          onTriggerObsidianSync,
+        })}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Backup & Obsidian/i }));
+
+    expect(screen.getByRole('alert').textContent).toContain(
+      'Permission denied writing TaskHUD.md',
+    );
+
+    // Triggering manual sync sets inline mirrorFeedback, which takes precedence over background lastError
+    fireEvent.click(screen.getByRole('button', { name: 'Sync Now' }));
+    await waitFor(() => {
+      expect(screen.getByText('Sync complete · 2 files.')).toBeTruthy();
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    // Whitespace-only lastError does not render an alert banner
+    rerender(
+      <SettingsPopover
+        {...createProps({
+          obsidianVaultDir: statusWithError.vaultDir,
+          obsidianSyncStatus: { ...statusWithError, lastError: '   ' },
+          onTriggerObsidianSync,
+        })}
+      />,
+    );
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
 });

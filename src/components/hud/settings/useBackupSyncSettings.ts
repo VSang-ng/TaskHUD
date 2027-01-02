@@ -293,12 +293,15 @@ export function useBackupSyncSettings({
     [error?.message],
   );
 
+  const lastMirrorError = obsidianSyncStatus?.lastError?.trim() || null;
+
   return {
     isMirrorEnabled: Boolean(obsidianSyncStatus?.enabled),
     syncedFilesCount: obsidianSyncStatus?.syncedFiles ?? 0,
     lastSyncedLabel: formatLastSyncedTime(
       obsidianSyncStatus?.lastSyncedAt ?? null,
     ),
+    lastMirrorError,
     vaultInput,
     mirrorAction,
     isMirrorBusy: mirrorAction !== null,
