@@ -1,6 +1,11 @@
 import type { ReactNode } from 'react';
 import { Check, ChevronDown, Ghost, Maximize2, Zap } from 'lucide-react';
 import { DEFAULT_HOTKEYS } from '../../lib/constants';
+import {
+  getFocusTimerProgress,
+  isFocusTimerActive,
+  type FocusTimerState,
+} from '../../lib/focusTimer';
 import type { ProjectSummaryDto, TaskDto } from '../../types/hud';
 import { IconButton } from '../ui/IconButton';
 import { ProjectDot } from '../ui/ProjectDot';
@@ -13,6 +18,7 @@ export interface MiniPillProps {
   onOpenSwitcher: () => void;
   onCompleteNextAction: (taskId: string) => void;
   onExpand: () => void;
+  focusTimer?: FocusTimerState | null;
   undoToastSlot?: ReactNode;
 }
 
@@ -26,15 +32,19 @@ export function MiniPill({
   onOpenSwitcher,
   onCompleteNextAction,
   onExpand,
+  focusTimer = null,
   undoToastSlot,
 }: MiniPillProps) {
   const projectLabel = project?.name ?? 'No active project';
   const dotColor = project?.color ?? '#64748B';
+  const showTimerBar = Boolean(focusTimer && isFocusTimerActive(focusTimer));
+  const timerProgress = focusTimer ? getFocusTimerProgress(focusTimer) : 0;
+  const isTimerPaused = focusTimer?.status === 'paused';
 
   return (
     <div className="flex w-[400px] flex-col">
       <div
-        className={`hud-shell flex h-[46px] w-[400px] items-center gap-[9px] pl-[11px] pr-[10px] ${
+        className={`hud-shell relative flex h-[46px] w-[400px] items-center gap-[9px] pl-[11px] pr-[10px] ${
           ghostMode
             ? 'hud-shell-ghost border-dashed border-amber-400/55'
             : ''
@@ -123,6 +133,26 @@ export function MiniPill({
             >
               <Maximize2 className="h-3 w-3" strokeWidth={1.9} />
             </IconButton>
+          </div>
+        )}
+
+        {showTimerBar && (
+          <div
+            role="progressbar"
+            aria-label="Focus timer progress"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={Math.round(timerProgress * 100)}
+            data-testid="mini-pill-focus-timer-bar"
+            className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-[rgba(245,158,11,0.14)]"
+          >
+            <div
+              data-testid="mini-pill-focus-timer-fill"
+              className={`h-full w-full origin-left bg-[#F59E0B] transition-transform duration-300 ease-linear ${
+                isTimerPaused ? 'opacity-45' : ''
+              }`}
+              style={{ transform: `scaleX(${timerProgress})` }}
+            />
           </div>
         )}
       </div>

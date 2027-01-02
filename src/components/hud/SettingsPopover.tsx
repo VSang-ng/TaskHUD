@@ -38,6 +38,7 @@ export interface SettingsPopoverProps {
   ghostMode: boolean;
   autostartEnabled: boolean;
   showInTaskbar: boolean;
+  focusTimerEnabled?: boolean;
   hotkeys: HotkeysDto;
   obsidianVaultDir: string | null;
   obsidianSyncStatus: ObsidianSyncStatusDto | null;
@@ -45,6 +46,7 @@ export interface SettingsPopoverProps {
   onToggleGhostMode: () => void;
   onToggleAutostart: () => void;
   onToggleShowInTaskbar: () => void;
+  onToggleFocusTimerEnabled?: () => void;
   onQuitApp: () => void;
   onUpdateHotkeys: (
     input: SettingsUpdateHotkeysInput,
@@ -257,6 +259,7 @@ export function SettingsPopover({
   ghostMode,
   autostartEnabled,
   showInTaskbar,
+  focusTimerEnabled = false,
   hotkeys,
   obsidianVaultDir,
   obsidianSyncStatus,
@@ -264,6 +267,7 @@ export function SettingsPopover({
   onToggleGhostMode,
   onToggleAutostart,
   onToggleShowInTaskbar,
+  onToggleFocusTimerEnabled,
   onQuitApp,
   onUpdateHotkeys,
   onLoadObsidianStatus,
@@ -819,6 +823,27 @@ export function SettingsPopover({
               checked={showInTaskbar}
               label="Show Icon in Taskbar"
               onToggle={onToggleShowInTaskbar}
+            />
+          </div>
+
+          <div className="h-px bg-[var(--hud-border-subtle)]" />
+
+          {/* Section 3b: Opt-in Focus Timer */}
+          <div className="flex items-center justify-between gap-2 py-2.5">
+            <div className="flex min-w-0 flex-col">
+              <span className="text-[11.5px] font-semibold text-[var(--text-primary)]">
+                Focus Timer
+              </span>
+              <span className="text-[10px] text-[var(--text-muted)]">
+                Opt-in silent Pomodoro timer with Mini Pill hairline bar
+              </span>
+            </div>
+            <SwitchControl
+              checked={focusTimerEnabled}
+              label="Enable Focus Timer"
+              onToggle={() => {
+                onToggleFocusTimerEnabled?.();
+              }}
             />
           </div>
 

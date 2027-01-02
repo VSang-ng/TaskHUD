@@ -10,6 +10,7 @@ import { QuickSwitcherModal } from './components/hud/QuickSwitcherModal';
 import { TaskDetailView } from './components/hud/TaskDetailView';
 import { TaskQueue } from './components/hud/TaskQueue';
 import { UndoToast } from './components/hud/UndoToast';
+import { useFocusTimer } from './hooks/useFocusTimer';
 import { useWindowHeightSync } from './hooks/useWindowHeightSync';
 import { HUD_DIMENSIONS, HUD_EVENTS } from './lib/constants';
 import { flushAllPendingSavesWithTimeout } from './lib/flushRegistry';
@@ -54,6 +55,7 @@ function isTauriRuntime(): boolean {
 export default function App() {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const restoreSwitcherTriggerRef = useRef(false);
+  const focusTimer = useFocusTimer();
 
   const initialized = useHudStore((state) => state.initialized);
   const error = useHudStore((state) => state.error);
@@ -471,6 +473,7 @@ export default function App() {
           onOpenSwitcher={handleOpenSwitcher}
           onCompleteNextAction={handleCompleteNextAction}
           onExpand={handleExpand}
+          focusTimer={focusTimer.state}
           undoToastSlot={undoToastElement}
         />
       ) : (
@@ -516,6 +519,7 @@ export default function App() {
           onDismissWarning={dismissWarning}
           onClearError={clearError}
           onOpenSwitcher={handleOpenSwitcher}
+          focusTimer={focusTimer}
           undoToastSlot={undoToastElement}
         >
           {activeProject ? (

@@ -29,6 +29,7 @@ export interface DragHeaderProps {
   ghostMode: boolean;
   autostartEnabled: boolean;
   showInTaskbar: boolean;
+  focusTimerEnabled?: boolean;
   hotkeys: HotkeysDto;
   obsidianVaultDir: string | null;
   obsidianSyncStatus: ObsidianSyncStatusDto | null;
@@ -41,6 +42,7 @@ export interface DragHeaderProps {
   onToggleGhostMode: () => void;
   onToggleAutostart: () => void;
   onToggleShowInTaskbar: () => void;
+  onToggleFocusTimerEnabled?: () => void;
   onQuitApp: () => void;
   onUpdateHotkeys: (
     input: SettingsUpdateHotkeysInput,
@@ -67,6 +69,7 @@ export function DragHeader({
   ghostMode,
   autostartEnabled,
   showInTaskbar,
+  focusTimerEnabled = false,
   hotkeys,
   obsidianVaultDir,
   obsidianSyncStatus,
@@ -79,6 +82,7 @@ export function DragHeader({
   onToggleGhostMode,
   onToggleAutostart,
   onToggleShowInTaskbar,
+  onToggleFocusTimerEnabled,
   onQuitApp,
   onUpdateHotkeys,
   onLoadObsidianStatus,
@@ -212,6 +216,7 @@ export function DragHeader({
         ghostMode={ghostMode}
         autostartEnabled={autostartEnabled}
         showInTaskbar={showInTaskbar}
+        focusTimerEnabled={focusTimerEnabled}
         hotkeys={hotkeys}
         obsidianVaultDir={obsidianVaultDir}
         obsidianSyncStatus={obsidianSyncStatus}
@@ -219,6 +224,7 @@ export function DragHeader({
         onToggleGhostMode={onToggleGhostMode}
         onToggleAutostart={onToggleAutostart}
         onToggleShowInTaskbar={onToggleShowInTaskbar}
+        onToggleFocusTimerEnabled={onToggleFocusTimerEnabled}
         onQuitApp={onQuitApp}
         onUpdateHotkeys={onUpdateHotkeys}
         onLoadObsidianStatus={onLoadObsidianStatus}

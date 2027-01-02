@@ -1,6 +1,7 @@
 import { Fragment } from 'react';
 import type { ReactNode } from 'react';
 import { AlertCircle, AlertTriangle, Ghost, X } from 'lucide-react';
+import type { UseFocusTimerReturn } from '../../hooks/useFocusTimer';
 import { DEFAULT_HOTKEYS } from '../../lib/constants';
 import type {
   AppErrorDto,
@@ -14,6 +15,7 @@ import type {
 import { IconButton } from '../ui/IconButton';
 import { Kbd } from '../ui/Kbd';
 import { DragHeader } from './DragHeader';
+import { FocusTimerBar } from './FocusTimerBar';
 import { ProjectStrip } from './ProjectStrip';
 import type { HotkeyUpdateResult } from './SettingsPopover';
 
@@ -63,6 +65,7 @@ export interface ExpandedCardProps {
   onDismissWarning: (index: number) => void;
   onClearError?: () => void;
   onOpenSwitcher?: () => void;
+  focusTimer?: UseFocusTimerReturn | null;
   children: ReactNode;
   undoToastSlot?: ReactNode;
 }
@@ -127,6 +130,7 @@ export function ExpandedCard({
   onDismissWarning,
   onClearError,
   onOpenSwitcher,
+  focusTimer = null,
   children,
   undoToastSlot,
 }: ExpandedCardProps) {
@@ -154,6 +158,7 @@ export function ExpandedCard({
           ghostMode={ghostMode}
           autostartEnabled={autostartEnabled}
           showInTaskbar={showInTaskbar}
+          focusTimerEnabled={focusTimer?.state.enabled ?? false}
           hotkeys={hotkeys}
           obsidianVaultDir={obsidianVaultDir}
           obsidianSyncStatus={obsidianSyncStatus}
@@ -166,6 +171,7 @@ export function ExpandedCard({
           onToggleGhostMode={onToggleGhostMode}
           onToggleAutostart={onToggleAutostart}
           onToggleShowInTaskbar={onToggleShowInTaskbar}
+          onToggleFocusTimerEnabled={focusTimer?.toggleEnabled}
           onQuitApp={onQuitApp}
           onUpdateHotkeys={onUpdateHotkeys}
           onLoadObsidianStatus={onLoadObsidianStatus}
@@ -263,6 +269,8 @@ export function ExpandedCard({
         <div className="flex min-h-0 flex-1 flex-col gap-[9px] overflow-y-auto px-3 pt-1.5 pb-2.5">
           {children}
         </div>
+
+        {focusTimer?.state.enabled && <FocusTimerBar focusTimer={focusTimer} />}
 
         <footer className="flex h-[30px] shrink-0 items-center justify-between border-t border-[rgba(255,255,255,0.06)] bg-[var(--surface-footer)] px-[11px] font-mono text-[10px] text-[var(--text-muted)]">
           <span className="inline-flex items-center gap-1.5">
