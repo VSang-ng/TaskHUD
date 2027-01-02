@@ -570,10 +570,12 @@ pub fn toggle_task_done_with_source(
     let previous_was_pinned = cur_pinned != 0;
 
     // Idempotency guard: avoid mutating completed_at/updated_at when retrying a no-op transition.
-    if (is_done && cur_done != 0) || (!is_done && cur_done == 0 && !restore_pinned) {
-        drop(tx);
-        let project = projects_repo::get_project_summary(conn, &project_id)?;
-        let tasks = list_tasks_for_project(conn, &project_id)?;
+    if (is_done && cur_done != 0)
+        || (!is_done && cur_done == 0 && (!restore_pinned || cur_pinned != 0))
+    {
+        let project = projects_repo::get_project_summary(&tx, &project_id)?;
+        let tasks = list_tasks_for_project(&tx, &project_id)?;
+        tx.commit()?;
 
         return Ok(ProjectDetailUpdateDto {
             project,
@@ -1207,6 +1209,72 @@ mod tests {
             .expect("t2 after");
         assert!(!t2_after.is_done);
         assert_eq!(t2_after.updated_at, orig_t2_updated);
+
+        // Calling toggle_task_done(false, true) on an already-open and already-pinned task is a strict no-op.
+        pin_task_as_next(&mut conn, &t2.id).expect("pin t2");
+        let pinned_t2 = get_task_by_id(&conn, &t2.id)
+            .expect("get pinned t2")
+            .expect("t2 exists");
+        let pinned_proj_updated = projects_repo::get_project_summary(&conn, &project.id)
+            .expect("proj after pin")
+            .updated_at;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let reopen_pinned_noop =
+            toggle_task_done(&mut conn, &t2.id, false, true).expect("reopen already open pinned");
+        let t2_pinned_after = reopen_pinned_noop
+            .tasks
+            .iter()
+            .find(|t| t.id == t2.id)
+            .expect("t2 pinned after");
+        assert!(!t2_pinned_after.is_done);
+        assert!(t2_pinned_after.is_pinned_next);
+        assert!(reopen_pinned_noop.previous_was_pinned);
+        assert_eq!(t2_pinned_after.updated_at, pinned_t2.updated_at);
+        assert_eq!(reopen_pinned_noop.project.updated_at, pinned_proj_updated);
+
+        // Retrying toggle_task_done(true) on an already-done subtask is a strict no-op and does not re-log.
+        let subs = break_down_task(
+            &mut conn,
+            &t2.id,
+            &[SubtaskInput {
+                title: "Only child".to_string(),
+                description: None,
+            }],
+            Some("test"),
+        )
+        .expect("break down t2");
+        let first_sub_done =
+            toggle_task_done_with_source(&mut conn, &subs[0].id, true, false, Some("test"))
+                .expect("complete subtask");
+        assert_eq!(
+            first_sub_done.auto_completed_parent_id.as_deref(),
+            Some(t2.id.as_str())
+        );
+        let done_sub = first_sub_done
+            .tasks
+            .iter()
+            .find(|t| t.id == subs[0].id)
+            .expect("done sub");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let second_sub_done =
+            toggle_task_done_with_source(&mut conn, &subs[0].id, true, false, Some("test"))
+                .expect("retry complete subtask");
+        assert_eq!(second_sub_done.auto_completed_parent_id, None);
+        let done_sub_again = second_sub_done
+            .tasks
+            .iter()
+            .find(|t| t.id == subs[0].id)
+            .expect("done sub again");
+        assert_eq!(done_sub_again.completed_at, done_sub.completed_at);
+        assert_eq!(done_sub_again.updated_at, done_sub.updated_at);
+        let auto_logs = activity_repo::list_activity_logs(
+            &conn,
+            &project.id,
+            10,
+            Some("parent_auto_completed"),
+        )
+        .expect("list auto complete logs");
+        assert_eq!(auto_logs.len(), 1);
     }
 
     #[test]

@@ -299,6 +299,8 @@ pub struct ObsidianSyncStatusDto {
     pub vault_dir: Option<String>,
     pub last_synced_at: Option<i64>,
     pub synced_files: usize,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 #[cfg(test)]
@@ -366,5 +368,24 @@ mod tests {
                 other => panic!("expected ValidationError for '{invalid}', got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn obsidian_sync_status_dto_defaults_missing_last_error_and_serializes_camel_case() {
+        let legacy_json = r#"{"enabled":true,"vaultDir":"D:\\Vault","lastSyncedAt":1700000000000,"syncedFiles":3}"#;
+        let parsed: ObsidianSyncStatusDto =
+            serde_json::from_str(legacy_json).expect("deserialize legacy ObsidianSyncStatusDto");
+        assert!(parsed.enabled);
+        assert_eq!(parsed.vault_dir.as_deref(), Some("D:\\Vault"));
+        assert_eq!(parsed.last_synced_at, Some(1_700_000_000_000));
+        assert_eq!(parsed.synced_files, 3);
+        assert_eq!(parsed.last_error, None);
+
+        let with_err = ObsidianSyncStatusDto {
+            last_error: Some("Duplicate project id in vault".to_string()),
+            ..parsed
+        };
+        let serialized = serde_json::to_value(&with_err).expect("serialize status with error");
+        assert_eq!(serialized["lastError"], "Duplicate project id in vault");
     }
 }

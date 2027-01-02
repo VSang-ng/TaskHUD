@@ -327,22 +327,43 @@ fn cli_binary_flag_parsing_double_dash_min_prefix_and_structured_exit_codes_e2e(
         assert_success_stdout(&run_hud(data_dir.path(), &["ctx"]), "hud ctx read literal");
     assert_eq!(ctx_literal.trim(), "--clear");
 
-    // 4. `hud done a` (<4-char prefix) returns validation exit code 2 (and structured JSON on --json).
+    // 4. `hud done a` (<4-char prefix) returns validation exit code 2 and emits JSON error on stdout.
     let short_prefix_out = run_hud(data_dir.path(), &["done", "a", "--json"]);
     assert_eq!(short_prefix_out.status.code(), Some(2));
-    let short_err_json: Value = serde_json::from_slice(&short_prefix_out.stderr)
-        .expect("stderr should be structured JSON in --json mode");
+    assert!(
+        short_prefix_out.stderr.is_empty(),
+        "stderr should stay empty when emitting JSON error to stdout"
+    );
+    let short_err_json: Value = serde_json::from_slice(&short_prefix_out.stdout)
+        .expect("stdout should be structured JSON error in --json mode");
     assert_eq!(short_err_json["code"], "VALIDATION_ERROR");
 
-    // 5. NotFound returns exit code 3 (and structured JSON on --json).
+    // 5. NotFound returns exit code 3 and emits JSON error on stdout in --json mode.
     let not_found_out = run_hud(data_dir.path(), &["switch", "no-such-project", "--json"]);
     assert_eq!(not_found_out.status.code(), Some(3));
-    let nf_err_json: Value = serde_json::from_slice(&not_found_out.stderr)
-        .expect("stderr should be structured JSON in --json mode");
+    assert!(
+        not_found_out.stderr.is_empty(),
+        "stderr should stay empty when emitting JSON error to stdout"
+    );
+    let nf_err_json: Value = serde_json::from_slice(&not_found_out.stdout)
+        .expect("stdout should be structured JSON error in --json mode");
     assert_eq!(nf_err_json["code"], "NOT_FOUND");
 
+    // Non-JSON errors still write human-readable diagnostics to stderr.
     let missing_task_out = run_hud(data_dir.path(), &["done", "deadbeef"]);
     assert_eq!(missing_task_out.status.code(), Some(3));
+    assert!(missing_task_out.stdout.is_empty());
+    assert!(!missing_task_out.stderr.is_empty());
+
+    // 6. Database / I/O error returns exit code 4 and emits JSON error on stdout in --json mode.
+    let blocker_file = data_dir.path().join("not-a-directory");
+    fs::write(&blocker_file, b"file").expect("create blocker file");
+    let db_err_out = run_hud(&blocker_file.join("nested"), &["next", "--json"]);
+    assert_eq!(db_err_out.status.code(), Some(4));
+    assert!(db_err_out.stderr.is_empty());
+    let db_err_json: Value = serde_json::from_slice(&db_err_out.stdout)
+        .expect("stdout should contain DB_ERROR JSON in --json mode");
+    assert_eq!(db_err_json["code"], "DB_ERROR");
 }
 
 #[test]

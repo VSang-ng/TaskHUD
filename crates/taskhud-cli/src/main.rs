@@ -11,7 +11,7 @@ fn main() -> ExitCode {
     if let Some(meta_output) = taskhud_cli::try_handle_meta_args(&args) {
         if let Err(err) = write_stdout_line(&meta_output) {
             let io_err = AppError::DbError(format!("Failed to write output: {err}"));
-            print_error(&io_err, json_mode);
+            print_error_to_stderr(&io_err, json_mode);
             return exit_code_for_error(&io_err);
         }
         return ExitCode::SUCCESS;
@@ -30,7 +30,7 @@ fn main() -> ExitCode {
             if !output.is_empty() {
                 if let Err(err) = write_stdout_line(&output) {
                     let io_err = AppError::DbError(format!("Failed to write output: {err}"));
-                    print_error(&io_err, json_mode);
+                    print_error_to_stderr(&io_err, json_mode);
                     return exit_code_for_error(&io_err);
                 }
             }
@@ -46,7 +46,7 @@ fn main() -> ExitCode {
 fn write_stdout_line(text: &str) -> io::Result<()> {
     let stdout = io::stdout();
     let mut handle = stdout.lock();
-    match writeln!(handle, "{text}") {
+    match writeln!(handle, "{text}").and_then(|()| handle.flush()) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(err) => Err(err),
@@ -54,6 +54,17 @@ fn write_stdout_line(text: &str) -> io::Result<()> {
 }
 
 fn print_error(err: &AppError, json_mode: bool) {
+    if json_mode {
+        if let Ok(serialized) = serde_json::to_string_pretty(err) {
+            if write_stdout_line(&serialized).is_ok() {
+                return;
+            }
+        }
+    }
+    print_error_to_stderr(err, json_mode);
+}
+
+fn print_error_to_stderr(err: &AppError, json_mode: bool) {
     let stderr = io::stderr();
     let mut handle = stderr.lock();
     if json_mode {

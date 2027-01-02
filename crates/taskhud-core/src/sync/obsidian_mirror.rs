@@ -1070,6 +1070,15 @@ pub fn sync_db_to_vault_once(
     vault_dir: &Path,
     hashes: &mut HashMap<PathBuf, u64>,
 ) -> AppResult<usize> {
+    let (written, _warnings) = sync_db_to_vault_once_detailed(conn, vault_dir, hashes)?;
+    Ok(written)
+}
+
+fn sync_db_to_vault_once_detailed(
+    conn: &Connection,
+    vault_dir: &Path,
+    hashes: &mut HashMap<PathBuf, u64>,
+) -> AppResult<(usize, Vec<String>)> {
     fs::create_dir_all(vault_dir).map_err(|e| {
         AppError::DbError(format!(
             "Failed to create Obsidian vault directory '{}': {e}",
@@ -1093,15 +1102,23 @@ pub fn sync_db_to_vault_once(
         hashes,
     };
     let mut files_written: usize = 0;
+    let mut warnings: Vec<String> = Vec::new();
 
     for project_id in all_project_ids {
         let disk_paths = existing_by_id.get(&project_id);
         if let Some(paths) = disk_paths {
             if paths.len() > 1 {
-                eprintln!(
-                    "[taskhud-obsidian] Skipping project '{project_id}' because {} vault files claim the same project id: {paths:?}",
-                    paths.len()
+                let file_names: Vec<String> = paths
+                    .iter()
+                    .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+                    .collect();
+                let msg = format!(
+                    "Duplicate project id '{project_id}' found in {} vault files ({}); skipped without deleting",
+                    paths.len(),
+                    file_names.join(", ")
                 );
+                eprintln!("[taskhud-obsidian] {msg}");
+                warnings.push(msg);
                 continue;
             }
         }
@@ -1129,13 +1146,15 @@ pub fn sync_db_to_vault_once(
             Err(AppError::ValidationError(msg)) => {
                 // Preserve both DB and disk safely when an individual note has invalid syntax
                 // or triggers the mass-delete guard, without blocking other projects.
-                eprintln!("[taskhud-obsidian] Skipped project '{project_id}': {msg}");
+                let warning = format!("Skipped project '{project_id}': {msg}");
+                eprintln!("[taskhud-obsidian] {warning}");
+                warnings.push(warning);
             }
             Err(err) => return Err(err),
         }
     }
 
-    Ok(files_written)
+    Ok((files_written, warnings))
 }
 
 /// Reconciles a single Markdown file against SQLite and `obsidian_sync_state` using the same
@@ -1148,39 +1167,53 @@ pub fn sync_file_to_db_once(
     file_path: &Path,
     hashes: &mut HashMap<PathBuf, u64>,
 ) -> AppResult<bool> {
+    let (changed, _warning) = sync_file_to_db_once_detailed(conn, file_path, hashes)?;
+    Ok(changed)
+}
+
+fn sync_file_to_db_once_detailed(
+    conn: &mut Connection,
+    file_path: &Path,
+    hashes: &mut HashMap<PathBuf, u64>,
+) -> AppResult<(bool, Option<String>)> {
     if !is_syncable_markdown_path(file_path) || !file_path.is_file() {
-        return Ok(false);
+        return Ok((false, None));
     }
 
     let Some(disk_file) = read_disk_project_file(file_path)? else {
-        return Ok(false);
+        return Ok((false, None));
     };
 
     let key = normalize_path_key(file_path);
     if hashes.get(&key) == Some(&disk_file.hash_u64) {
         // Echo from our own write or unchanged file — ignore safely.
-        return Ok(false);
+        return Ok((false, None));
     }
 
     if !has_taskhud_frontmatter(&disk_file.content) {
-        return Ok(false);
+        return Ok((false, None));
     }
 
     let project_id = match extract_frontmatter_project_id(&disk_file.content) {
         Some(id) => id,
-        None => return Ok(false),
+        None => return Ok((false, None)),
     };
 
     let vault_dir = file_path.parent().unwrap_or_else(|| Path::new("."));
     let existing_by_id = scan_existing_taskhud_files(vault_dir);
     if let Some(paths) = existing_by_id.get(&project_id) {
         if paths.len() > 1 {
-            eprintln!(
-                "[taskhud-obsidian] Skipping file '{}' because {} vault files claim duplicate project id '{project_id}': {paths:?}",
-                file_path.display(),
-                paths.len()
+            let file_names: Vec<String> = paths
+                .iter()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+                .collect();
+            let msg = format!(
+                "Duplicate project id '{project_id}' found in {} vault files ({}); skipped without deleting",
+                paths.len(),
+                file_names.join(", ")
             );
-            return Ok(false);
+            eprintln!("[taskhud-obsidian] {msg}");
+            return Ok((false, Some(msg)));
         }
     }
 
@@ -1209,7 +1242,20 @@ pub fn sync_file_to_db_once(
         )?
     };
 
-    Ok(outcome.db_changed)
+    Ok((outcome.db_changed, None))
+}
+
+fn set_last_error(slot: &Arc<Mutex<Option<String>>>, err: Option<String>) {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = err;
+}
+
+fn join_warnings(warnings: &[String]) -> Option<String> {
+    if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("; "))
+    }
 }
 
 /// Live 2-way background mirror between TaskHUD's SQLite WAL database and an Obsidian Vault folder.
@@ -1220,6 +1266,7 @@ pub struct ObsidianMirror {
     sync_lock: Arc<Mutex<()>>,
     last_hashes: Arc<Mutex<HashMap<PathBuf, u64>>>,
     last_synced_at: Arc<Mutex<Option<i64>>>,
+    last_error: Arc<Mutex<Option<String>>>,
     watcher: Option<RecommendedWatcher>,
     worker_thread: Option<JoinHandle<()>>,
 }
@@ -1243,6 +1290,7 @@ impl ObsidianMirror {
         let sync_lock = Arc::new(Mutex::new(()));
         let last_hashes = Arc::new(Mutex::new(HashMap::new()));
         let last_synced_at = Arc::new(Mutex::new(None));
+        let last_error = Arc::new(Mutex::new(None));
 
         // Capture `PRAGMA data_version` before `initial_reconcile` and before spawning the
         // worker thread so any external WAL commit arriving during or immediately after
@@ -1251,15 +1299,16 @@ impl ObsidianMirror {
         let initial_data_version = db::get_data_version(&conn).unwrap_or(0);
 
         // Initial 3-way reconciliation pass before watching for live deltas.
-        {
+        let initial_warnings = {
             let _sync_guard = sync_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut hashes = last_hashes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            initial_reconcile(&mut conn, &vault_dir, &mut hashes)?;
-        }
+            initial_reconcile(&mut conn, &vault_dir, &mut hashes)?
+        };
+        set_last_error(&last_error, join_warnings(&initial_warnings));
         {
             let mut ts = last_synced_at
                 .lock()
@@ -1303,6 +1352,7 @@ impl ObsidianMirror {
         let thread_sync_lock = Arc::clone(&sync_lock);
         let thread_hashes = Arc::clone(&last_hashes);
         let thread_synced_at = Arc::clone(&last_synced_at);
+        let thread_last_error = Arc::clone(&last_error);
         let thread_vault = vault_dir.clone();
 
         let loop_ctx = MirrorLoopContext {
@@ -1313,6 +1363,7 @@ impl ObsidianMirror {
             sync_lock: thread_sync_lock,
             last_hashes: thread_hashes,
             last_synced_at: thread_synced_at,
+            last_error: thread_last_error,
             initial_data_version,
         };
 
@@ -1334,6 +1385,7 @@ impl ObsidianMirror {
             sync_lock,
             last_hashes,
             last_synced_at,
+            last_error,
             watcher: Some(watcher),
             worker_thread: Some(worker_thread),
         })
@@ -1358,12 +1410,18 @@ impl ObsidianMirror {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .len();
+        let last_error = self
+            .last_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
 
         ObsidianSyncStatusDto {
             enabled: !self.stop_flag.load(Ordering::SeqCst),
             vault_dir: Some(self.vault_dir.to_string_lossy().to_string()),
             last_synced_at,
             synced_files,
+            last_error,
         }
     }
 
@@ -1381,22 +1439,37 @@ impl ObsidianMirror {
             .sync_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let conn = open_mirror_connection(&self.db_path)?;
-        let written = {
+        let conn = match open_mirror_connection(&self.db_path) {
+            Ok(conn) => conn,
+            Err(err) => {
+                set_last_error(&self.last_error, Some(err.to_string()));
+                return Err(err);
+            }
+        };
+        let sync_res = {
             let mut hashes = self
                 .last_hashes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            sync_db_to_vault_once(&conn, &self.vault_dir, &mut hashes)?
+            sync_db_to_vault_once_detailed(&conn, &self.vault_dir, &mut hashes)
         };
-        if written > 0 {
-            let mut ts = self
-                .last_synced_at
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *ts = Some(now_ms());
+        match sync_res {
+            Ok((written, warnings)) => {
+                set_last_error(&self.last_error, join_warnings(&warnings));
+                if written > 0 {
+                    let mut ts = self
+                        .last_synced_at
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *ts = Some(now_ms());
+                }
+                Ok(written)
+            }
+            Err(err) => {
+                set_last_error(&self.last_error, Some(err.to_string()));
+                Err(err)
+            }
         }
-        Ok(written)
     }
 }
 
@@ -1422,9 +1495,9 @@ fn initial_reconcile(
     conn: &mut Connection,
     vault_dir: &Path,
     hashes: &mut HashMap<PathBuf, u64>,
-) -> AppResult<()> {
-    sync_db_to_vault_once(conn, vault_dir, hashes)?;
-    Ok(())
+) -> AppResult<Vec<String>> {
+    let (_written, warnings) = sync_db_to_vault_once_detailed(conn, vault_dir, hashes)?;
+    Ok(warnings)
 }
 
 struct MirrorLoopContext {
@@ -1435,6 +1508,7 @@ struct MirrorLoopContext {
     sync_lock: Arc<Mutex<()>>,
     last_hashes: Arc<Mutex<HashMap<PathBuf, u64>>>,
     last_synced_at: Arc<Mutex<Option<i64>>>,
+    last_error: Arc<Mutex<Option<String>>>,
     initial_data_version: i64,
 }
 
@@ -1447,6 +1521,7 @@ fn run_mirror_loop(ctx: MirrorLoopContext) {
         sync_lock,
         last_hashes,
         last_synced_at,
+        last_error,
         initial_data_version,
     } = ctx;
 
@@ -1486,44 +1561,79 @@ fn run_mirror_loop(ctx: MirrorLoopContext) {
 
         for path in ready_paths {
             pending_files.remove(&path);
-            let changed = {
+            let res = {
                 let _sync_guard = sync_lock
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let mut hashes = last_hashes
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                sync_file_to_db_once(&mut conn, &path, &mut hashes).unwrap_or(false)
+                sync_file_to_db_once_detailed(&mut conn, &path, &mut hashes)
             };
-            if changed {
-                let mut ts = last_synced_at
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *ts = Some(now_ms());
+            match res {
+                Ok((changed, Some(warning))) => {
+                    set_last_error(&last_error, Some(warning));
+                    if changed {
+                        let mut ts = last_synced_at
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        *ts = Some(now_ms());
+                    }
+                }
+                Ok((true, None)) => {
+                    set_last_error(&last_error, None);
+                    let mut ts = last_synced_at
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    *ts = Some(now_ms());
+                }
+                Ok((false, None)) => {}
+                Err(err) => {
+                    let msg = format!("Failed to sync '{}': {err}", path.display());
+                    eprintln!("[taskhud-obsidian] {msg}");
+                    set_last_error(&last_error, Some(msg));
+                }
             }
         }
 
         // Detect external SQLite WAL commits via `PRAGMA data_version` and reconcile with vault.
         if now_instant.duration_since(last_db_check) >= db_check_interval {
             last_db_check = now_instant;
-            if let Ok(current_ver) = db::get_data_version(&conn) {
-                if current_ver != last_data_version {
-                    last_data_version = current_ver;
-                    let written = {
-                        let _sync_guard = sync_lock
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let mut hashes = last_hashes
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        sync_db_to_vault_once(&conn, &vault_dir, &mut hashes).unwrap_or(0)
-                    };
-                    if written > 0 {
-                        let mut ts = last_synced_at
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        *ts = Some(now_ms());
+            match db::get_data_version(&conn) {
+                Ok(current_ver) => {
+                    if current_ver != last_data_version {
+                        last_data_version = current_ver;
+                        let res = {
+                            let _sync_guard = sync_lock
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let mut hashes = last_hashes
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            sync_db_to_vault_once_detailed(&conn, &vault_dir, &mut hashes)
+                        };
+                        match res {
+                            Ok((written, warnings)) => {
+                                set_last_error(&last_error, join_warnings(&warnings));
+                                if written > 0 {
+                                    let mut ts = last_synced_at
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    *ts = Some(now_ms());
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("Failed to reconcile vault: {err}");
+                                eprintln!("[taskhud-obsidian] {msg}");
+                                set_last_error(&last_error, Some(msg));
+                            }
+                        }
                     }
+                }
+                Err(err) => {
+                    let msg = format!("Failed to check SQLite data_version: {err}");
+                    eprintln!("[taskhud-obsidian] {msg}");
+                    set_last_error(&last_error, Some(msg));
                 }
             }
         }
@@ -2214,5 +2324,167 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn mirror_surfaces_and_clears_last_error_for_duplicate_id_and_invalid_notes() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "taskhud_mirror_last_error_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let data_dir = base_dir.join("data");
+        let vault_dir = base_dir.join("vault");
+        let db_path = data_dir.join(db::DB_FILENAME);
+
+        {
+            let mut conn = db::init_database(&data_dir).expect("init db");
+            let proj = projects_repo::create_project(&mut conn, "Error Surface", "#F59E0B")
+                .expect("create project");
+            for idx in 1..=3 {
+                tasks_repo::create_task(&mut conn, &proj.id, &format!("Task {idx}"))
+                    .expect("create task");
+            }
+
+            let mirror = ObsidianMirror::start(vault_dir.clone(), db_path.clone())
+                .expect("start clean mirror");
+            assert_eq!(mirror.status().last_error, None);
+
+            // 1. Introduce a duplicate vault note sharing the same project ID -> surfaces last_error
+            //    without deleting either file, and clears once the duplicate is removed.
+            let orig_path = vault_dir.join(project_filename(&proj.name, &proj.id));
+            let dup_path = vault_dir.join("error-surface-duplicate.md");
+            let orig_md = fs::read_to_string(&orig_path).expect("read original note");
+            fs::write(&dup_path, orig_md.as_bytes()).expect("write duplicate note");
+
+            mirror.sync_now().expect("sync_now with duplicate id");
+            let dup_err = mirror
+                .status()
+                .last_error
+                .expect("duplicate project id must populate last_error");
+            assert!(
+                dup_err.contains(&proj.id),
+                "expected project id in last_error, got: {dup_err}"
+            );
+            assert!(orig_path.is_file(), "original note must stay intact");
+            assert!(dup_path.is_file(), "duplicate note must stay intact");
+
+            fs::remove_file(&dup_path).expect("remove duplicate note");
+            mirror
+                .sync_now()
+                .expect("sync_now after resolving duplicate");
+            assert_eq!(
+                mirror.status().last_error,
+                None,
+                "last_error must clear once duplicate is resolved"
+            );
+
+            // 2. Live watcher edit triggering mass-delete guard -> surfaces last_error on status(),
+            //    then valid edit clears last_error back to None.
+            let wiped_md = format!(
+                "---\nid: \"{}\"\nname: \"Error Surface\"\nstatus: active\ncolor: \"#F59E0B\"\nsort_order: 0\ncontext_note: \"\"\n---\n\n# Error Surface\n",
+                proj.id
+            );
+            fs::write(&orig_path, wiped_md.as_bytes()).expect("write wiped note");
+
+            let mut surfaced = false;
+            for _ in 0..30 {
+                if let Some(err) = mirror.status().last_error {
+                    if err.contains("Mass-delete guard") {
+                        surfaced = true;
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                surfaced,
+                "live watcher must surface mass-delete validation error in status().last_error"
+            );
+
+            // Restore valid content + add a new task -> live watcher imports and clears last_error.
+            let fixed_md = format!("{orig_md}- [ ] Recovered task\n");
+            fs::write(&orig_path, fixed_md.as_bytes()).expect("restore valid note");
+
+            let mut cleared = false;
+            for _ in 0..30 {
+                if mirror.status().last_error.is_none()
+                    && tasks_repo::list_tasks_for_project(&conn, &proj.id)
+                        .expect("list tasks")
+                        .iter()
+                        .any(|t| t.title == "Recovered task")
+                {
+                    cleared = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                cleared,
+                "valid vault edit must import and clear status().last_error"
+            );
+
+            mirror.stop();
+        }
+
+        let _ = fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn cross_project_duplicate_task_id_in_vault_does_not_ping_pong_between_projects() {
+        let temp_vault =
+            std::env::temp_dir().join(format!("taskhud_no_pingpong_{}", uuid::Uuid::new_v4()));
+
+        let mut conn = open_test_db();
+        let proj_a = projects_repo::create_project(&mut conn, "Alpha", "#F59E0B").expect("a");
+        let proj_b = projects_repo::create_project(&mut conn, "Beta", "#38BDF8").expect("b");
+        let task_a = tasks_repo::create_task(&mut conn, &proj_a.id, "Alpha task").expect("ta");
+        let _task_b = tasks_repo::create_task(&mut conn, &proj_b.id, "Beta task").expect("tb");
+
+        let mut hashes = HashMap::new();
+        assert_eq!(
+            sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("initial sync"),
+            2
+        );
+
+        let path_a = temp_vault.join(project_filename(&proj_a.name, &proj_a.id));
+        let path_b = temp_vault.join(project_filename(&proj_b.name, &proj_b.id));
+
+        // Copy-paste Alpha's stamped task line verbatim into Beta's Markdown note.
+        let md_b = fs::read_to_string(&path_b).expect("read beta md");
+        let pasted_b = format!(
+            "{md_b}- [ ] Copied from Alpha <!-- taskhud:id={},order=200 -->\n",
+            task_a.id
+        );
+        fs::write(&path_b, pasted_b.as_bytes()).expect("write beta with duplicate task id");
+
+        assert!(sync_file_to_db_once(&mut conn, &path_b, &mut hashes).expect("import beta edit"));
+
+        // Alpha still owns its original task ID untouched.
+        let tasks_a = tasks_repo::list_tasks_for_project(&conn, &proj_a.id).expect("list a");
+        assert_eq!(tasks_a.len(), 1);
+        assert_eq!(tasks_a[0].id, task_a.id);
+
+        // Beta received a freshly minted UUID and its vault file was re-stamped to prevent ping-pong.
+        let tasks_b = tasks_repo::list_tasks_for_project(&conn, &proj_b.id).expect("list b");
+        assert_eq!(tasks_b.len(), 2);
+        let copied = tasks_b
+            .iter()
+            .find(|t| t.title == "Copied from Alpha")
+            .expect("copied task in beta");
+        assert_ne!(copied.id, task_a.id);
+
+        let restamped_b = fs::read_to_string(&path_b).expect("read restamped beta md");
+        assert!(restamped_b.contains(&copied.id));
+        assert!(!restamped_b.contains(&task_a.id));
+
+        // Subsequent passes on both sides are strict no-ops (zero ping-pong).
+        assert!(!sync_file_to_db_once(&mut conn, &path_a, &mut hashes).expect("noop a"));
+        assert!(!sync_file_to_db_once(&mut conn, &path_b, &mut hashes).expect("noop b"));
+        assert_eq!(
+            sync_db_to_vault_once(&conn, &temp_vault, &mut hashes).expect("noop vault sync"),
+            0
+        );
+
+        let _ = fs::remove_dir_all(&temp_vault);
     }
 }

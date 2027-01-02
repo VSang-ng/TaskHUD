@@ -347,6 +347,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "workspace_path": {
                         "type": ["string", "null"],
+                        "minLength": 1,
                         "maxLength": WORKSPACE_PATH_MAX_CHARS,
                         "description": "Workspace directory path to bind, or null to clear the existing binding."
                     }

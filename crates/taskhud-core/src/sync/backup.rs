@@ -1882,6 +1882,21 @@ mod tests {
             Some("C:\\LocalMachine\\Vault")
         );
 
+        // Importing a snapshot with `obsidian_vault_dir: None` must also preserve the local vault path.
+        let mut without_vault: BackupSnapshotDto =
+            serde_json::from_str(&json).expect("parse snapshot");
+        without_vault.settings.obsidian_vault_dir = None;
+        let without_vault_json =
+            serde_json::to_string(&without_vault).expect("serialize snapshot without vault");
+        import_json_snapshot(&mut existing_dst, &without_vault_json)
+            .expect("import snapshot without vault");
+        let after_none_import =
+            settings_repo::get_all_settings(&existing_dst).expect("read settings after none");
+        assert_eq!(
+            after_none_import.obsidian_vault_dir.as_deref(),
+            Some("C:\\LocalMachine\\Vault")
+        );
+
         // Fresh DB with unset `obsidian_vault_dir` -> adopts the backup's vault path.
         let mut fresh_dst = open_test_db();
         import_json_snapshot(&mut fresh_dst, &json).expect("import into fresh db");

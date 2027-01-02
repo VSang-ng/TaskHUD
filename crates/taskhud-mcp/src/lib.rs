@@ -1049,4 +1049,77 @@ mod tests {
         let unbound = parse_tool_payload(&step3_res[5]);
         assert!(unbound["project"]["workspacePath"].is_null());
     }
+
+    #[test]
+    fn mcp_all_tool_schemas_declare_min_and_max_length_constraints_matching_core() {
+        let tools = tools::list_tools();
+        assert_eq!(tools.len(), 12);
+
+        let find_props = |tool_name: &str| -> serde_json::Map<String, Value> {
+            tools
+                .iter()
+                .find(|t| t.name == tool_name)
+                .unwrap_or_else(|| panic!("missing tool '{tool_name}'"))
+                .input_schema["properties"]
+                .as_object()
+                .expect("properties object")
+                .clone()
+        };
+
+        let add_props = find_props("add_task");
+        assert_eq!(add_props["title"]["minLength"], 1);
+        assert_eq!(add_props["title"]["maxLength"], 240);
+        assert_eq!(add_props["description"]["minLength"], 0);
+        assert_eq!(add_props["description"]["maxLength"], 4000);
+        assert_eq!(add_props["workspace_path"]["minLength"], 1);
+        assert_eq!(add_props["workspace_path"]["maxLength"], 1024);
+
+        let update_props = find_props("update_task");
+        assert_eq!(update_props["task_id"]["minLength"], 1);
+        assert_eq!(update_props["title"]["minLength"], 1);
+        assert_eq!(update_props["title"]["maxLength"], 240);
+        assert_eq!(update_props["description"]["minLength"], 0);
+        assert_eq!(update_props["description"]["maxLength"], 4000);
+
+        let ctx_props = find_props("update_context");
+        assert_eq!(ctx_props["context_note"]["minLength"], 0);
+        assert_eq!(ctx_props["context_note"]["maxLength"], 500);
+
+        let ensure_props = find_props("ensure_project");
+        assert_eq!(ensure_props["workspace_path"]["minLength"], 1);
+        assert_eq!(ensure_props["workspace_path"]["maxLength"], 1024);
+        assert_eq!(ensure_props["name"]["minLength"], 1);
+        assert_eq!(ensure_props["name"]["maxLength"], 80);
+        assert_eq!(ensure_props["color"]["minLength"], 4);
+        assert_eq!(ensure_props["color"]["maxLength"], 7);
+
+        let bind_props = find_props("bind_project_workspace");
+        assert_eq!(bind_props["project_id"]["minLength"], 1);
+        assert_eq!(bind_props["workspace_path"]["minLength"], 1);
+        assert_eq!(bind_props["workspace_path"]["maxLength"], 1024);
+
+        let breakdown_props = find_props("break_down_task");
+        assert_eq!(breakdown_props["task_id"]["minLength"], 1);
+        assert_eq!(breakdown_props["subtasks"]["minItems"], 1);
+        assert_eq!(
+            breakdown_props["subtasks"]["items"]["properties"]["title"]["minLength"],
+            1
+        );
+        assert_eq!(
+            breakdown_props["subtasks"]["items"]["properties"]["title"]["maxLength"],
+            240
+        );
+        assert_eq!(
+            breakdown_props["subtasks"]["items"]["properties"]["description"]["maxLength"],
+            4000
+        );
+
+        let log_props = find_props("log_activity");
+        assert_eq!(log_props["summary"]["minLength"], 1);
+        assert_eq!(log_props["summary"]["maxLength"], 500);
+        assert_eq!(log_props["event_type"]["minLength"], 1);
+        assert_eq!(log_props["event_type"]["maxLength"], 64);
+        assert_eq!(log_props["source"]["minLength"], 1);
+        assert_eq!(log_props["source"]["maxLength"], 64);
+    }
 }

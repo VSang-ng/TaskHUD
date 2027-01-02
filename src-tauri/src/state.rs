@@ -147,6 +147,7 @@ impl SyncHandles {
                 vault_dir: None,
                 last_synced_at: None,
                 synced_files: 0,
+                last_error: None,
             },
         }
     }

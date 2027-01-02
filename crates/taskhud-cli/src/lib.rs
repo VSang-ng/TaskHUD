@@ -1180,28 +1180,33 @@ fn cmd_log(
     }
 
     let resolved_task_id = if let Some(tq) = task_query {
+        let query = tq.trim();
         let all_tasks = tasks_repo::list_tasks_for_project(conn, &project.id)?;
-        let tq_lower = tq.to_ascii_lowercase();
-        let matched: Vec<&TaskDto> = all_tasks
-            .iter()
-            .filter(|t| {
-                t.id.eq_ignore_ascii_case(tq)
-                    || (tq.chars().count() >= MIN_ID_PREFIX_LEN
-                        && t.id.to_ascii_lowercase().starts_with(&tq_lower))
-            })
-            .collect();
-        match matched.len() {
-            1 => Some(matched[0].id.clone()),
-            0 => {
-                return Err(AppError::NotFound(format!(
-                    "No task matching ID '{tq}' in project '{}'",
-                    project.name
-                )));
-            }
-            n => {
-                return Err(AppError::ValidationError(format!(
-                    "Ambiguous task ID prefix '{tq}' matches {n} tasks"
-                )));
+        if let Some(exact) = all_tasks.iter().find(|t| t.id.eq_ignore_ascii_case(query)) {
+            Some(exact.id.clone())
+        } else if query.chars().count() < MIN_ID_PREFIX_LEN {
+            return Err(AppError::ValidationError(format!(
+                "Task ID prefix '{query}' is too short; provide at least {MIN_ID_PREFIX_LEN} characters (or the full task ID)."
+            )));
+        } else {
+            let tq_lower = query.to_ascii_lowercase();
+            let matched: Vec<&TaskDto> = all_tasks
+                .iter()
+                .filter(|t| t.id.to_ascii_lowercase().starts_with(&tq_lower))
+                .collect();
+            match matched.len() {
+                1 => Some(matched[0].id.clone()),
+                0 => {
+                    return Err(AppError::NotFound(format!(
+                        "No task matching ID '{query}' in project '{}'",
+                        project.name
+                    )));
+                }
+                n => {
+                    return Err(AppError::ValidationError(format!(
+                        "Ambiguous task ID prefix '{query}' matches {n} tasks"
+                    )));
+                }
             }
         }
     } else {
@@ -1974,6 +1979,12 @@ mod tests {
             "--clear"
         );
 
+        let ctx_json_literal = run_with_conn(&mut conn, &args(&["ctx", "--json", "--", "--clear"]))
+            .expect("ctx --json -- --clear");
+        let ctx_summary: ProjectSummaryDto =
+            serde_json::from_str(&ctx_json_literal).expect("parse ctx json literal");
+        assert_eq!(ctx_summary.context_note, "--clear");
+
         // Sole `-h`/`--help` right after a subcommand still prints help.
         let sub_help = try_handle_meta_args(&args(&["add", "--help"])).expect("add --help");
         assert!(sub_help.contains("EXIT CODES:"));
@@ -1999,6 +2010,23 @@ mod tests {
             run_with_conn(&mut conn, &args(&["pin", "abc"])),
             Err(AppError::ValidationError(_))
         ));
+        assert!(matches!(
+            run_with_conn(&mut conn, &args(&["log", "--task", "abc", "Short prefix"])),
+            Err(AppError::ValidationError(_))
+        ));
+
+        // Exact full task ID always works even alongside min-prefix rules.
+        let seeded_tasks = tasks_repo::list_tasks_for_project(
+            &conn,
+            &projects_repo::list_project_summaries(&conn).expect("list projects")[0].id,
+        )
+        .expect("list seeded tasks");
+        let exact_log = run_with_conn(
+            &mut conn,
+            &args(&["log", "--task", &seeded_tasks[0].id, "Exact ID log"]),
+        )
+        .expect("log with exact full task id");
+        assert!(exact_log.contains("Exact ID log"));
 
         // 1-based numeric index `hud pin 2` still works.
         let pinned = run_with_conn(&mut conn, &args(&["pin", "2"])).expect("pin index 2");
