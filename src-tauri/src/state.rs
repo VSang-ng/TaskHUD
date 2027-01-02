@@ -72,13 +72,47 @@ pub struct SyncHandles {
     pub obsidian_generation: Arc<AtomicU64>,
 }
 
+/// Acquires a SQLite connection mutex, recovering gracefully if a previous holder panicked.
+///
+/// If a panicking caller left an explicit SQLite transaction open (`!is_autocommit()`), issues
+/// `ROLLBACK` before clearing poison. If `ROLLBACK` fails, poison is intentionally retained so
+/// subsequent callers never run against a transaction-stuck connection.
+fn with_db_mutex<T>(
+    db: &Mutex<Connection>,
+    f: impl FnOnce(&mut Connection) -> AppResult<T>,
+) -> AppResult<T> {
+    let mut conn = match db.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            log::warn!("Database connection mutex was poisoned; attempting recovery");
+            let guard = poisoned.into_inner();
+            if !guard.is_autocommit() {
+                match guard.execute_batch("ROLLBACK") {
+                    Ok(()) => {
+                        log::warn!(
+                            "Rolled back uncommitted SQLite transaction during DB mutex poison recovery"
+                        );
+                    }
+                    Err(err) => {
+                        log::error!(
+                            "Failed to roll back uncommitted SQLite transaction during DB mutex poison recovery: {err}"
+                        );
+                        return Err(AppError::DbError(format!(
+                            "Database connection mutex poisoned and rollback failed: {err}"
+                        )));
+                    }
+                }
+            }
+            db.clear_poison();
+            guard
+        }
+    };
+    f(&mut conn)
+}
+
 impl SyncHandles {
     pub fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> AppResult<T>) -> AppResult<T> {
-        let mut conn = self
-            .db
-            .lock()
-            .map_err(|_| AppError::DbError("Database connection mutex poisoned".to_string()))?;
-        f(&mut conn)
+        with_db_mutex(&self.db, f)
     }
 
     /// Clones the active `Arc<ObsidianMirror>` handle and releases the state mutex immediately.
@@ -138,6 +172,7 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub last_expanded_height: Arc<Mutex<f64>>,
     pub hud_mode: Arc<AtomicU8>,
+    pub hud_visible: Arc<AtomicBool>,
     pub ghost_mode: Arc<AtomicBool>,
     pub ghost_suspended_for_switcher: Arc<AtomicBool>,
     pub tray_always_on_top_item: Arc<Mutex<Option<CheckMenuItem<Wry>>>>,
@@ -158,6 +193,7 @@ impl AppState {
             data_dir,
             last_expanded_height: Arc::new(Mutex::new(HUD_EXPANDED_DEFAULT_HEIGHT)),
             hud_mode: Arc::new(AtomicU8::new(HUD_MODE_EXPANDED)),
+            hud_visible: Arc::new(AtomicBool::new(false)),
             ghost_mode: Arc::new(AtomicBool::new(false)),
             ghost_suspended_for_switcher: Arc::new(AtomicBool::new(false)),
             tray_always_on_top_item: Arc::new(Mutex::new(None)),
@@ -212,6 +248,14 @@ impl AppState {
         self.hud_mode.store(encode_hud_mode(mode), Ordering::SeqCst);
     }
 
+    pub fn is_hud_visible(&self) -> bool {
+        self.hud_visible.load(Ordering::SeqCst)
+    }
+
+    pub fn set_hud_visible(&self, visible: bool) {
+        self.hud_visible.store(visible, Ordering::SeqCst);
+    }
+
     pub fn get_registered_shortcuts(&self) -> [Option<Shortcut>; 3] {
         *self
             .registered_shortcuts
@@ -238,6 +282,10 @@ impl AppState {
 
     pub fn mark_quit_in_progress(&self) {
         self.quit_in_progress.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_quit_in_progress(&self) -> bool {
+        self.quit_in_progress.load(Ordering::SeqCst)
     }
 
     pub fn is_ghost_mode(&self) -> bool {
@@ -296,11 +344,7 @@ impl AppState {
     }
 
     pub fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> AppResult<T>) -> AppResult<T> {
-        let mut conn = self
-            .db
-            .lock()
-            .map_err(|_| AppError::DbError("Database connection mutex poisoned".to_string()))?;
-        f(&mut conn)
+        with_db_mutex(&self.db, f)
     }
 
     pub fn current_obsidian_generation(&self) -> u64 {
@@ -405,9 +449,87 @@ mod tests {
     #[test]
     fn quit_in_progress_is_idempotent() {
         let state = AppState::new(open_test_db(), PathBuf::from("."));
+        assert!(!state.is_quit_in_progress());
         assert!(state.try_begin_quit());
+        assert!(state.is_quit_in_progress());
         assert!(!state.try_begin_quit());
         assert!(!state.try_begin_quit());
+    }
+
+    #[test]
+    fn hud_visible_defaults_false_and_quit_flag_reflects_transitions() {
+        let state = AppState::new(open_test_db(), PathBuf::from("."));
+        assert!(!state.is_hud_visible());
+        state.set_hud_visible(true);
+        assert!(state.is_hud_visible());
+        state.set_hud_visible(false);
+        assert!(!state.is_hud_visible());
+
+        assert!(!state.is_quit_in_progress());
+        state.mark_quit_in_progress();
+        assert!(state.is_quit_in_progress());
+    }
+
+    #[test]
+    fn with_db_recovers_from_poisoned_mutex_and_clears_poison() {
+        let state = Arc::new(AppState::new(open_test_db(), PathBuf::from(".")));
+        let state_for_panic = Arc::clone(&state);
+
+        let handle = std::thread::spawn(move || {
+            let _ = state_for_panic.with_db(|_conn| -> AppResult<()> {
+                panic!("simulated panic while holding AppState DB mutex");
+            });
+        });
+
+        assert!(handle.join().is_err());
+        assert!(state.db.is_poisoned());
+
+        let result: i64 = state
+            .with_db(|conn| Ok(conn.query_row("SELECT 1", [], |row| row.get(0))?))
+            .expect("recover from poisoned AppState DB mutex");
+        assert_eq!(result, 1);
+        assert!(!state.db.is_poisoned());
+    }
+
+    #[test]
+    fn sync_handles_with_db_rolls_back_uncommitted_transaction_on_poison() {
+        let state = AppState::new(open_test_db(), PathBuf::from("."));
+        let handles = state.sync_handles();
+        let handles_for_panic = handles.clone();
+
+        let thread = std::thread::spawn(move || {
+            let _ = handles_for_panic.with_db(|conn| -> AppResult<()> {
+                conn.execute_batch("BEGIN IMMEDIATE")?;
+                crate::db::settings_repo::set_value(conn, "poison_tx_key", "uncommitted")?;
+                panic!("simulated panic mid-transaction");
+            });
+        });
+
+        assert!(thread.join().is_err());
+        assert!(handles.db.is_poisoned());
+
+        let recovered_val = handles
+            .with_db(|conn| {
+                assert!(
+                    conn.is_autocommit(),
+                    "Expected uncommitted transaction to be rolled back during poison recovery"
+                );
+                crate::db::settings_repo::get_value(conn, "poison_tx_key")
+            })
+            .expect("recover SyncHandles DB mutex after mid-tx panic");
+        assert_eq!(recovered_val, None);
+        assert!(!handles.db.is_poisoned());
+
+        // Subsequent writes must work normally once poison is cleared and autocommit restored.
+        handles
+            .with_db(|conn| {
+                crate::db::settings_repo::set_value(conn, "poison_tx_key", "committed_after")
+            })
+            .expect("write after recovery");
+        let after_val = handles
+            .with_db(|conn| crate::db::settings_repo::get_value(conn, "poison_tx_key"))
+            .expect("read after recovery");
+        assert_eq!(after_val.as_deref(), Some("committed_after"));
     }
 
     #[test]

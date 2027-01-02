@@ -426,6 +426,9 @@ pub fn init_window_from_settings(app: &AppHandle, settings: &HudSettingsDto) -> 
     // Reveal the initially-hidden window only after safe physical positioning and sizing
     // complete so startup never flashes at the wrong monitor/DPI or steals focus.
     show_window_no_activate(&window)?;
+    if let Some(state) = app.try_state::<AppState>() {
+        state.set_hud_visible(true);
+    }
     Ok(())
 }
 
@@ -487,19 +490,235 @@ pub fn set_show_in_taskbar(app: &AppHandle, enabled: bool) -> AppResult<bool> {
     Ok(enabled)
 }
 
+/// Testable boundary abstracting Tauri/Win32 operations used by Ghost Mode and Quick Switcher
+/// transitions (mirrors `shortcuts::ShortcutBackend`).
+pub(crate) trait SwitcherWindowOps {
+    fn capture_foreground_hwnd(&self) -> Option<isize>;
+    fn restore_foreground_hwnd(&self, hwnd: isize);
+    fn set_ignore_cursor_events(&self, ignore: bool) -> AppResult<()>;
+    fn unminimize(&self);
+    fn show(&self) -> AppResult<()>;
+    fn hide(&self) -> AppResult<()>;
+    fn set_focus(&self) -> AppResult<()>;
+    fn sync_tray_ghost(&self, state: &AppState, enabled: bool);
+    fn emit_ghost_mode_changed(&self, enabled: bool) -> AppResult<()>;
+    fn emit_open_switcher(&self) -> AppResult<()>;
+}
+
+struct TauriSwitcherWindowOps<'a> {
+    app: &'a AppHandle,
+    window: &'a WebviewWindow,
+}
+
+impl<'a> TauriSwitcherWindowOps<'a> {
+    fn new(app: &'a AppHandle, window: &'a WebviewWindow) -> Self {
+        Self { app, window }
+    }
+}
+
+impl SwitcherWindowOps for TauriSwitcherWindowOps<'_> {
+    fn capture_foreground_hwnd(&self) -> Option<isize> {
+        #[cfg(target_os = "windows")]
+        {
+            let own_hwnd = win32::window_hwnd_isize(self.window).unwrap_or(0);
+            let fg_hwnd = win32::foreground_hwnd_isize();
+            if fg_hwnd != 0 && fg_hwnd != own_hwnd && !win32::is_ignored_focus_target(fg_hwnd) {
+                return Some(fg_hwnd);
+            }
+        }
+        None
+    }
+
+    fn restore_foreground_hwnd(&self, hwnd: isize) {
+        #[cfg(target_os = "windows")]
+        win32::restore_foreground_hwnd(hwnd);
+
+        #[cfg(not(target_os = "windows"))]
+        let _ = hwnd;
+    }
+
+    fn set_ignore_cursor_events(&self, ignore: bool) -> AppResult<()> {
+        self.window.set_ignore_cursor_events(ignore).map_tauri_err()
+    }
+
+    fn unminimize(&self) {
+        let _ = self.window.unminimize();
+    }
+
+    fn show(&self) -> AppResult<()> {
+        self.window.show().map_tauri_err()
+    }
+
+    fn hide(&self) -> AppResult<()> {
+        self.window.hide().map_tauri_err()
+    }
+
+    fn set_focus(&self) -> AppResult<()> {
+        self.window.set_focus().map_tauri_err()
+    }
+
+    fn sync_tray_ghost(&self, state: &AppState, enabled: bool) {
+        crate::tray::sync_ghost_check(state, enabled);
+    }
+
+    fn emit_ghost_mode_changed(&self, enabled: bool) -> AppResult<()> {
+        self.app
+            .emit(EVENT_GHOST_MODE_CHANGED, enabled)
+            .map_tauri_err()
+    }
+
+    fn emit_open_switcher(&self) -> AppResult<()> {
+        self.app.emit(EVENT_OPEN_SWITCHER, ()).map_tauri_err()
+    }
+}
+
+fn apply_ghost_mode_with<O: SwitcherWindowOps>(
+    ops: &O,
+    state: &AppState,
+    enabled: bool,
+) -> AppResult<bool> {
+    ops.set_ignore_cursor_events(enabled)?;
+    state.set_ghost_suspended(false);
+    state.set_ghost_mode_flag(enabled);
+    ops.sync_tray_ghost(state, enabled);
+    ops.emit_ghost_mode_changed(enabled)?;
+    Ok(enabled)
+}
+
+fn restore_previous_hwnd(state: &AppState, old_hwnd: Option<isize>) {
+    if let Some(prev) = old_hwnd {
+        state.set_prev_hwnd(prev);
+    }
+}
+
+fn rollback_suspended_cursor_events<O: SwitcherWindowOps>(
+    ops: &O,
+    state: &AppState,
+    context: &str,
+) {
+    if let Err(rb_err) = ops.set_ignore_cursor_events(true) {
+        log::warn!("Failed to roll back Ghost Mode after {context}: {rb_err}");
+        // Click-through was already disabled before `show()`/`set_focus()`, and re-enabling it
+        // failed; sync AppState, Tray, and UI to `false` so state matches the live OS window.
+        state.set_ghost_mode_flag(false);
+        ops.sync_tray_ghost(state, false);
+        if let Err(emit_err) = ops.emit_ghost_mode_changed(false) {
+            log::warn!(
+                "Failed to emit {EVENT_GHOST_MODE_CHANGED}(false) after rollback failure: {emit_err}"
+            );
+        }
+    }
+}
+
+fn open_for_switcher_with<O: SwitcherWindowOps>(ops: &O, state: &AppState) -> AppResult<()> {
+    let old_hwnd = ops.capture_foreground_hwnd().map(|hwnd| {
+        let previous = state.take_prev_hwnd();
+        state.set_prev_hwnd(hwnd);
+        previous
+    });
+
+    let was_ghost = state.is_ghost_mode();
+    if was_ghost {
+        if let Err(err) = ops.set_ignore_cursor_events(false) {
+            restore_previous_hwnd(state, old_hwnd);
+            return Err(err);
+        }
+    }
+
+    ops.unminimize();
+    if let Err(err) = ops.show() {
+        if was_ghost {
+            rollback_suspended_cursor_events(ops, state, "switcher show error");
+        }
+        restore_previous_hwnd(state, old_hwnd);
+        return Err(err);
+    }
+    state.set_hud_visible(true);
+
+    if let Err(err) = ops.set_focus() {
+        if was_ghost {
+            rollback_suspended_cursor_events(ops, state, "switcher focus error");
+        }
+        restore_previous_hwnd(state, old_hwnd);
+        return Err(err);
+    }
+
+    if was_ghost {
+        state.set_ghost_suspended(true);
+        state.set_ghost_mode_flag(false);
+        ops.sync_tray_ghost(state, false);
+        if let Err(err) = ops.emit_ghost_mode_changed(false) {
+            log::warn!("Failed to emit {EVENT_GHOST_MODE_CHANGED}(false) for switcher: {err}");
+        }
+    }
+
+    if let Err(err) = ops.emit_open_switcher() {
+        if was_ghost && state.take_ghost_suspended() {
+            if let Err(rb_err) = apply_ghost_mode_with(ops, state, true) {
+                log::warn!("Failed to roll back Ghost Mode after switcher emit error: {rb_err}");
+            }
+        }
+        restore_previous_hwnd(state, old_hwnd);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn restore_prev_focus_with<O: SwitcherWindowOps>(ops: &O, state: &AppState) -> AppResult<()> {
+    // Take suspension flag BEFORE restoring foreground HWND so a synchronous Focused(false)
+    // event cannot double-restore or race with this normal close path.
+    let should_restore_ghost = state.take_ghost_suspended();
+    let prev_hwnd = state.take_prev_hwnd();
+
+    ops.restore_foreground_hwnd(prev_hwnd);
+
+    if should_restore_ghost {
+        apply_ghost_mode_with(ops, state, true)?;
+    }
+
+    Ok(())
+}
+
+/// Restores Ghost Mode if it was suspended for Quick Switcher and clears `prev_hwnd`.
+///
+/// Returns `true` if a suspension was consumed, or `false` (lock-free no-op) otherwise.
+fn restore_suspended_ghost_with<O: SwitcherWindowOps>(ops: &O, state: &AppState) -> bool {
+    if !state.take_ghost_suspended() {
+        return false;
+    }
+    let _ = state.take_prev_hwnd();
+    if let Err(err) = apply_ghost_mode_with(ops, state, true) {
+        log::warn!("Failed to restore suspended Ghost Mode: {err}");
+    }
+    true
+}
+
+fn handle_hide_with_ghost_restore<O: SwitcherWindowOps>(
+    ops: &O,
+    state: &AppState,
+) -> AppResult<()> {
+    let _ = restore_suspended_ghost_with(ops, state);
+    ops.hide()?;
+    state.set_hud_visible(false);
+    Ok(())
+}
+
+fn handle_window_destroyed(state: &AppState) {
+    let _ = state.take_ghost_suspended();
+    let _ = state.take_prev_hwnd();
+    state.set_ghost_mode_flag(false);
+    state.set_hud_visible(false);
+}
+
 /// Enables or disables click-through Ghost Mode (`WS_EX_TRANSPARENT` via Tauri v2's
 /// `set_ignore_cursor_events`), clears any pending switcher suspension so explicit user
 /// intent always wins, updates `AppState`, syncs the System Tray checkmark, and emits
 /// `hud://ghost-mode-changed`.
 pub fn set_ghost_mode(app: &AppHandle, state: &AppState, enabled: bool) -> AppResult<bool> {
     let window = get_hud_window(app)?;
-    window.set_ignore_cursor_events(enabled).map_tauri_err()?;
-    state.set_ghost_suspended(false);
-    state.set_ghost_mode_flag(enabled);
-    crate::tray::sync_ghost_check(state, enabled);
-    app.emit(EVENT_GHOST_MODE_CHANGED, enabled)
-        .map_tauri_err()?;
-    Ok(enabled)
+    let ops = TauriSwitcherWindowOps::new(app, &window);
+    apply_ghost_mode_with(&ops, state, enabled)
 }
 
 /// Flips the current Ghost Mode state.
@@ -508,7 +727,8 @@ pub fn toggle_ghost_mode(app: &AppHandle, state: &AppState) -> AppResult<bool> {
     set_ghost_mode(app, state, next)
 }
 
-/// Saves the current physical window coordinates (best-effort) and hides the HUD to the System Tray.
+/// Saves the current physical window coordinates (best-effort), restores any suspended Ghost Mode,
+/// and hides the HUD to the System Tray.
 pub fn hide_to_tray(app: &AppHandle, state: &AppState) -> AppResult<()> {
     let window = get_hud_window(app)?;
     if let Ok(phys) = window.outer_position() {
@@ -522,8 +742,8 @@ pub fn hide_to_tray(app: &AppHandle, state: &AppState) -> AppResult<()> {
             }
         }
     }
-    window.hide().map_tauri_err()?;
-    Ok(())
+    let ops = TauriSwitcherWindowOps::new(app, &window);
+    handle_hide_with_ghost_restore(&ops, state)
 }
 
 /// Resets the HUD to the primary monitor's top-right `work_area` corner and persists the new
@@ -544,6 +764,7 @@ pub fn reset_position(app: &AppHandle, state: &AppState) -> AppResult<WindowPosi
 
     if !window.is_visible().unwrap_or(true) {
         show_window_no_activate(&window)?;
+        state.set_hud_visible(true);
     }
 
     Ok(safe)
@@ -554,6 +775,9 @@ pub(crate) fn show_no_activate_if_hidden(app: &AppHandle) -> AppResult<()> {
     let window = get_hud_window(app)?;
     if !window.is_visible().map_tauri_err()? {
         show_window_no_activate(&window)?;
+        if let Some(state) = app.try_state::<AppState>() {
+            state.set_hud_visible(true);
+        }
     }
     Ok(())
 }
@@ -564,9 +788,17 @@ pub(crate) fn show_no_activate_if_hidden(app: &AppHandle) -> AppResult<()> {
 pub fn toggle_visibility_no_activate(app: &AppHandle) -> AppResult<()> {
     let window = get_hud_window(app)?;
     if window.is_visible().map_tauri_err()? {
-        window.hide().map_tauri_err()?;
+        if let Some(state) = app.try_state::<AppState>() {
+            let ops = TauriSwitcherWindowOps::new(app, &window);
+            handle_hide_with_ghost_restore(&ops, &state)?;
+        } else {
+            window.hide().map_tauri_err()?;
+        }
     } else {
         show_window_no_activate(&window)?;
+        if let Some(state) = app.try_state::<AppState>() {
+            state.set_hud_visible(true);
+        }
     }
     Ok(())
 }
@@ -576,47 +808,16 @@ pub fn toggle_visibility_no_activate(app: &AppHandle) -> AppResult<()> {
 /// Quick Switcher, focuses the HUD, and emits `hud://open-switcher`.
 pub fn open_for_switcher(app: &AppHandle, state: &AppState) -> AppResult<()> {
     let window = get_hud_window(app)?;
-
-    #[cfg(target_os = "windows")]
-    {
-        let own_hwnd = win32::window_hwnd_isize(&window).unwrap_or(0);
-        let fg_hwnd = win32::foreground_hwnd_isize();
-        if fg_hwnd != 0 && fg_hwnd != own_hwnd && !win32::is_ignored_focus_target(fg_hwnd) {
-            state.set_prev_hwnd(fg_hwnd);
-        }
-    }
-
-    if state.is_ghost_mode() {
-        window.set_ignore_cursor_events(false).map_tauri_err()?;
-        state.set_ghost_suspended(true);
-        state.set_ghost_mode_flag(false);
-        crate::tray::sync_ghost_check(state, false);
-        let _ = app.emit(EVENT_GHOST_MODE_CHANGED, false);
-    }
-
-    let _ = window.unminimize();
-    window.show().map_tauri_err()?;
-    window.set_focus().map_tauri_err()?;
-    app.emit(EVENT_OPEN_SWITCHER, ()).map_tauri_err()?;
-    Ok(())
+    let ops = TauriSwitcherWindowOps::new(app, &window);
+    open_for_switcher_with(&ops, state)
 }
 
 /// Restores focus back to the foreground window saved prior to opening Quick Switcher,
 /// and re-enables Ghost Mode if it was temporarily suspended for Quick Switcher.
 pub fn restore_prev_focus(app: &AppHandle, state: &AppState) -> AppResult<()> {
-    let prev_hwnd = state.take_prev_hwnd();
-
-    #[cfg(target_os = "windows")]
-    win32::restore_foreground_hwnd(prev_hwnd);
-
-    #[cfg(not(target_os = "windows"))]
-    let _ = prev_hwnd;
-
-    if state.take_ghost_suspended() {
-        set_ghost_mode(app, state, true)?;
-    }
-
-    Ok(())
+    let window = get_hud_window(app)?;
+    let ops = TauriSwitcherWindowOps::new(app, &window);
+    restore_prev_focus_with(&ops, state)
 }
 
 /// Brings the existing HUD window to the front and focuses it (used by single-instance guard).
@@ -624,12 +825,19 @@ pub fn show_and_focus_existing(app: &AppHandle) -> AppResult<()> {
     let window = get_hud_window(app)?;
     let _ = window.unminimize();
     window.show().map_tauri_err()?;
+    if let Some(state) = app.try_state::<AppState>() {
+        state.set_hud_visible(true);
+    }
     window.set_focus().map_tauri_err()?;
     Ok(())
 }
 
 /// Attaches native window listeners:
-/// - `CloseRequested`: prevents termination, persists physical coordinates, and hides to System Tray.
+/// - `CloseRequested`: prevents termination, persists physical coordinates, restores suspended
+///   Ghost Mode, and hides to System Tray.
+/// - `Focused(false)`: restores suspended Ghost Mode and clears `prev_hwnd` on click-outside /
+///   Alt+Tab so Quick Switcher can never leave click-through stuck off.
+/// - `Destroyed`: clears Ghost Mode suspension, `prev_hwnd`, `ghost_mode`, and `hud_visible`.
 /// - `Moved`: debounces `300ms` via an atomic generation counter and single lightweight worker
 ///   thread (no tokio daemon) before writing physical `(x, y)` to SQLite.
 pub fn attach_window_events(app: &AppHandle) -> AppResult<()> {
@@ -646,6 +854,19 @@ pub fn attach_window_events(app: &AppHandle) -> AppResult<()> {
                 let _ = hide_to_tray(&app_handle, &state);
             } else if let Ok(win) = get_hud_window(&app_handle) {
                 let _ = win.hide();
+            }
+        }
+        WindowEvent::Focused(false) => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                if let Ok(win) = get_hud_window(&app_handle) {
+                    let ops = TauriSwitcherWindowOps::new(&app_handle, &win);
+                    let _ = restore_suspended_ghost_with(&ops, &state);
+                }
+            }
+        }
+        WindowEvent::Destroyed => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                handle_window_destroyed(&state);
             }
         }
         WindowEvent::Moved(phys_pos) => {
@@ -1213,5 +1434,306 @@ mod tests {
         assert!(is_taskbar_window_class("Shell_SecondaryTrayWnd"));
         assert!(!is_taskbar_window_class("Chrome_WidgetWin_1"));
         assert!(!is_taskbar_window_class("CASCADIA_HOSTING_WINDOW_CLASS"));
+    }
+
+    struct MockSwitcherWindowOps<'a> {
+        events: Mutex<Vec<String>>,
+        captured_hwnd: Option<isize>,
+        fail_show: bool,
+        fail_focus: bool,
+        fail_emit_open_switcher: bool,
+        fail_enable_ignore_cursor: bool,
+        on_restore_hwnd: Option<&'a dyn Fn(&Self)>,
+    }
+
+    impl<'a> MockSwitcherWindowOps<'a> {
+        fn new(captured_hwnd: Option<isize>) -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+                captured_hwnd,
+                fail_show: false,
+                fail_focus: false,
+                fail_emit_open_switcher: false,
+                fail_enable_ignore_cursor: false,
+                on_restore_hwnd: None,
+            }
+        }
+
+        fn push(&self, event: String) {
+            self.events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(event);
+        }
+
+        fn recorded_events(&self) -> Vec<String> {
+            self.events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    impl SwitcherWindowOps for MockSwitcherWindowOps<'_> {
+        fn capture_foreground_hwnd(&self) -> Option<isize> {
+            self.captured_hwnd
+        }
+
+        fn restore_foreground_hwnd(&self, hwnd: isize) {
+            self.push(format!("restore_hwnd:{hwnd}"));
+            if let Some(cb) = self.on_restore_hwnd {
+                cb(self);
+            }
+        }
+
+        fn set_ignore_cursor_events(&self, ignore: bool) -> AppResult<()> {
+            if ignore && self.fail_enable_ignore_cursor {
+                self.push("ignore_cursor:true:err".to_string());
+                return Err(AppError::WindowError(
+                    "simulated set_ignore_cursor_events(true) failure".to_string(),
+                ));
+            }
+            self.push(format!("ignore_cursor:{ignore}"));
+            Ok(())
+        }
+
+        fn unminimize(&self) {
+            self.push("unminimize".to_string());
+        }
+
+        fn show(&self) -> AppResult<()> {
+            if self.fail_show {
+                self.push("show:err".to_string());
+                return Err(AppError::WindowError("simulated show failure".to_string()));
+            }
+            self.push("show".to_string());
+            Ok(())
+        }
+
+        fn hide(&self) -> AppResult<()> {
+            self.push("hide".to_string());
+            Ok(())
+        }
+
+        fn set_focus(&self) -> AppResult<()> {
+            if self.fail_focus {
+                self.push("focus:err".to_string());
+                return Err(AppError::WindowError("simulated focus failure".to_string()));
+            }
+            self.push("focus".to_string());
+            Ok(())
+        }
+
+        fn sync_tray_ghost(&self, _state: &AppState, enabled: bool) {
+            self.push(format!("tray_ghost:{enabled}"));
+        }
+
+        fn emit_ghost_mode_changed(&self, enabled: bool) -> AppResult<()> {
+            self.push(format!("emit_ghost:{enabled}"));
+            Ok(())
+        }
+
+        fn emit_open_switcher(&self) -> AppResult<()> {
+            if self.fail_emit_open_switcher {
+                self.push("emit_open_switcher:err".to_string());
+                return Err(AppError::WindowError("simulated emit failure".to_string()));
+            }
+            self.push("emit_open_switcher".to_string());
+            Ok(())
+        }
+    }
+
+    fn new_test_state() -> AppState {
+        AppState::new(crate::db::open_test_db(), std::path::PathBuf::from("."))
+    }
+
+    #[test]
+    fn switcher_ghost_mode_normal_open_and_restore_round_trip() {
+        let state = new_test_state();
+        state.set_ghost_mode_flag(true);
+
+        // Simulate a synchronous WindowEvent::Focused(false) firing inside restore_foreground_hwnd
+        // to prove take_ghost_suspended() before restore prevents any double-restore race.
+        let focus_loss_consumed = AtomicBool::new(false);
+        let focus_loss_cb = |ops: &MockSwitcherWindowOps<'_>| {
+            let consumed = restore_suspended_ghost_with(ops, &state);
+            focus_loss_consumed.store(consumed, Ordering::SeqCst);
+        };
+        let mut ops = MockSwitcherWindowOps::new(Some(0x1234));
+        ops.on_restore_hwnd = Some(&focus_loss_cb);
+
+        open_for_switcher_with(&ops, &state).expect("open switcher");
+        assert!(state.is_hud_visible());
+        assert!(!state.is_ghost_mode());
+        assert!(state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+
+        restore_prev_focus_with(&ops, &state).expect("restore prev focus");
+        assert!(!focus_loss_consumed.load(Ordering::SeqCst));
+        assert!(state.is_ghost_mode());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+        assert_eq!(state.take_prev_hwnd(), 0);
+
+        let events = ops.recorded_events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.as_str() == "ignore_cursor:true")
+                .count(),
+            1,
+            "Ghost mode must be restored exactly once even if Focused(false) fires synchronously"
+        );
+    }
+
+    #[test]
+    fn switcher_open_rolls_back_ghost_mode_and_prev_hwnd_on_show_focus_and_emit_failures() {
+        // 1. show() fails -> rolls back click-through, leaves ghost_mode=true & prev_hwnd restored
+        let state = new_test_state();
+        state.set_ghost_mode_flag(true);
+        state.set_prev_hwnd(0x5555);
+        let mut ops = MockSwitcherWindowOps::new(Some(0x9999));
+        ops.fail_show = true;
+        assert!(open_for_switcher_with(&ops, &state).is_err());
+        assert!(state.is_ghost_mode());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+        assert!(!state.is_hud_visible());
+        assert_eq!(state.take_prev_hwnd(), 0x5555);
+        assert!(ops
+            .recorded_events()
+            .contains(&"ignore_cursor:true".to_string()));
+
+        // 2. set_focus() fails -> rolls back click-through & prev_hwnd, hud_visible reflects show()
+        let state = new_test_state();
+        state.set_ghost_mode_flag(true);
+        let mut ops = MockSwitcherWindowOps::new(Some(0x7777));
+        ops.fail_focus = true;
+        assert!(open_for_switcher_with(&ops, &state).is_err());
+        assert!(state.is_ghost_mode());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+        assert!(state.is_hud_visible());
+        assert_eq!(state.take_prev_hwnd(), 0);
+        assert!(ops
+            .recorded_events()
+            .contains(&"ignore_cursor:true".to_string()));
+
+        // 3. emit_open_switcher() fails -> rolls back full ghost mode state, tray, event & prev_hwnd
+        let state = new_test_state();
+        state.set_ghost_mode_flag(true);
+        let mut ops = MockSwitcherWindowOps::new(Some(0x8888));
+        ops.fail_emit_open_switcher = true;
+        assert!(open_for_switcher_with(&ops, &state).is_err());
+        assert!(state.is_ghost_mode());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+        assert_eq!(state.take_prev_hwnd(), 0);
+        let events = ops.recorded_events();
+        assert!(events.contains(&"tray_ghost:true".to_string()));
+        assert!(events.contains(&"emit_ghost:true".to_string()));
+
+        // 4. Double failure: show() fails AND rollback set_ignore_cursor_events(true) fails ->
+        //    state, tray, and UI sync to false so they match the live OS window.
+        let state = new_test_state();
+        state.set_ghost_mode_flag(true);
+        state.set_prev_hwnd(0x4242);
+        let mut ops = MockSwitcherWindowOps::new(Some(0x9999));
+        ops.fail_show = true;
+        ops.fail_enable_ignore_cursor = true;
+        assert!(open_for_switcher_with(&ops, &state).is_err());
+        assert!(!state.is_ghost_mode());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+        assert_eq!(state.take_prev_hwnd(), 0x4242);
+        let events = ops.recorded_events();
+        assert!(events.contains(&"ignore_cursor:true:err".to_string()));
+        assert!(events.contains(&"tray_ghost:false".to_string()));
+        assert!(events.contains(&"emit_ghost:false".to_string()));
+    }
+
+    #[test]
+    fn switcher_abnormal_close_on_focus_loss_restores_ghost_mode_and_makes_late_restore_noop() {
+        let state = new_test_state();
+        state.set_ghost_mode_flag(true);
+        let ops = MockSwitcherWindowOps::new(Some(0x2222));
+
+        open_for_switcher_with(&ops, &state).expect("open switcher");
+        assert!(restore_suspended_ghost_with(&ops, &state));
+        assert!(state.is_ghost_mode());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+        assert_eq!(state.take_prev_hwnd(), 0);
+
+        // A late restore_prev_focus() call after focus loss must be a safe no-op.
+        let count_before = ops.recorded_events().len();
+        restore_prev_focus_with(&ops, &state).expect("late restore");
+        let late_events = &ops.recorded_events()[count_before..];
+        assert_eq!(late_events, &["restore_hwnd:0".to_string()]);
+    }
+
+    #[test]
+    fn switcher_abnormal_close_on_hide_restores_ghost_mode_and_clears_hud_visible() {
+        let state = new_test_state();
+        state.set_ghost_mode_flag(true);
+        let ops = MockSwitcherWindowOps::new(Some(0x3333));
+
+        open_for_switcher_with(&ops, &state).expect("open switcher");
+        assert!(state.is_hud_visible());
+
+        handle_hide_with_ghost_restore(&ops, &state).expect("hide with ghost restore");
+        assert!(state.is_ghost_mode());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+        assert!(!state.is_hud_visible());
+        assert_eq!(state.take_prev_hwnd(), 0);
+
+        // Even if restoring click-through fails during hide, hide must still succeed cleanly.
+        state.set_ghost_mode_flag(true);
+        let mut failing_ops = MockSwitcherWindowOps::new(Some(0x4444));
+        open_for_switcher_with(&failing_ops, &state).expect("open switcher 2");
+        failing_ops.fail_enable_ignore_cursor = true;
+        handle_hide_with_ghost_restore(&failing_ops, &state)
+            .expect("hide must still succeed when ghost restore warns");
+        assert!(!state.is_hud_visible());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn explicit_ghost_toggle_while_suspended_takes_precedence_over_focus_loss() {
+        let state = new_test_state();
+        state.set_ghost_mode_flag(true);
+        let ops = MockSwitcherWindowOps::new(Some(0x6666));
+
+        open_for_switcher_with(&ops, &state).expect("open switcher");
+        // User explicitly turns Ghost Mode OFF while Quick Switcher is open.
+        apply_ghost_mode_with(&ops, &state, false).expect("explicit ghost off");
+        assert!(!state.is_ghost_mode());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+
+        // Subsequent focus loss MUST NOT override the user's explicit OFF choice.
+        assert!(!restore_suspended_ghost_with(&ops, &state));
+        assert!(!state.is_ghost_mode());
+    }
+
+    #[test]
+    fn non_ghost_abnormal_close_leaves_ghost_mode_and_prev_hwnd_untouched() {
+        let state = new_test_state();
+        state.set_prev_hwnd(0xAAAA);
+        let ops = MockSwitcherWindowOps::new(Some(0xBBBB));
+
+        // Ghost Mode is OFF; focus loss is a lock-free no-op.
+        assert!(!restore_suspended_ghost_with(&ops, &state));
+        assert!(!state.is_ghost_mode());
+        assert_eq!(state.take_prev_hwnd(), 0xAAAA);
+        assert!(ops.recorded_events().is_empty());
+    }
+
+    #[test]
+    fn window_destroyed_clears_ghost_and_visibility_state() {
+        let state = new_test_state();
+        state.set_ghost_mode_flag(true);
+        let ops = MockSwitcherWindowOps::new(Some(0xCCCC));
+
+        open_for_switcher_with(&ops, &state).expect("open switcher");
+        state.set_ghost_mode_flag(true);
+        handle_window_destroyed(&state);
+
+        assert!(!state.is_ghost_mode());
+        assert!(!state.ghost_suspended_for_switcher.load(Ordering::SeqCst));
+        assert!(!state.is_hud_visible());
+        assert_eq!(state.take_prev_hwnd(), 0);
     }
 }
