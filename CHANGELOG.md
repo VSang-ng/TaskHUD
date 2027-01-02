@@ -4,6 +4,47 @@ All notable changes to **TaskHUD** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2027-01-02
+
+AI IDE workspace auto-bind, 1-level subtasks with parent auto-complete and atomic Undo, activity logs, opt-in Focus Timer, Quick Capture modifiers, and full-stack reliability hardening release.
+
+### Added
+
+- **SQLite Schema v4, Workspace Auto-Bind, 1-Level Subtasks & Activity Logs (`taskhud-core`):**
+  - Added Schema v4 migration (`LATEST_VERSION = 4` with automatic pre-migration `VACUUM INTO` `.bak.3` backup) introducing `projects.workspace_path` (`<= 1024` chars, partial index), `tasks.parent_task_id` (`ON DELETE CASCADE`, strict 1-level depth, `is_pinned_next = 0` check constraint), and `activity_logs` (`project_id CASCADE`, `task_id SET NULL`) backed by `activity_repo`.
+  - Added Windows case-insensitive exact and longest-ancestor `find_project_by_workspace_path` matching without sibling-prefix false positives, atomic `break_down_task`, and subtask-to-parent auto-completion inside `toggle_task_done` (recording `parent_auto_completed` and returning parent pin state for atomic 4-second Undo).
+  - Added lossless 1-level indented subtask Markdown round-trips (byte-for-byte identical when no subtasks exist, excluding `workspace_path` and `activity_logs` from `.md` notes) and JSON backup Schema v2 with backward-compatible v1 import.
+- **MCP Server v1.6 (`taskhud-mcp`, 12 Tools) & Companion CLI (`hud`):**
+  - Upgraded `taskhud-mcp` with `SessionContext` (`clientInfo.name` auto-attribution on `activity_logs`), `initialize.instructions` teaching the 4-step AI IDE workflow, safe unbound `workspace_path` rejection, and 6 new tools: `ensure_project`, `get_project_tasks`, `bind_project_workspace`, `break_down_task`, `log_activity`, and `get_project_log`.
+  - Added CLI subcommands and flags: `hud bind`, `hud list --subtasks [--done] [--cwd] [--json]`, `hud sub`, `hud log`, and `hud setup-agent <claude|codex|antigravity>`.
+- **Desktop HUD UI — Subtasks, Workspace Binding & Activity Log Drawer:**
+  - Wired Tauri IPC commands and HUD components for 1-level subtasks (progress pills, inline subtask management inside `TaskDetailView`, and atomic subtask-to-parent auto-complete Undo), project `workspacePath` binding in `ProjectStrip`, and the `ActivityLogDrawer` with quick log entry.
+- **Opt-In Minimal Focus Timer & Quick Capture Modifiers:**
+  - Added an opt-in, off-by-default minimal Focus Timer (`15m` / `25m` / `50m`, Start/Pause/Reset in `ExpandedCard`, silent 2px Signal Amber hairline progress bar along `MiniPill` preserving `400 × 46 px` geometry with zero OS popups or focus steal).
+  - Added keyboard-first Quick Switcher capture modifiers (`+ !task` to pin immediately as Next Action, `+ @project task` to capture into any project without switching active project) with live preview badges and safe literal fallback on ambiguity.
+
+### Fixed
+
+- **Tauri Shell, DB Watcher & Ghost Mode Hardening:**
+  - Hardened `db_watcher` with a read-only SQLite connection (`SQLITE_OPEN_READ_ONLY`), adaptive visible (`300ms`) vs. hidden (`2000ms`) polling, own-write suppression, lazy reconnect, and deduplicated warning logs.
+  - Added poisoned SQLite mutex recovery (`ROLLBACK` + `clear_poison`), closed Ghost Click-Through Mode suspension/restore leak paths across hide/focus-loss/destroy events, filtered `Shell_SecondaryTrayWnd` and `NotifyIconOverflowWindow` from foreground capture, kept cached `hud_mode` synchronized across startup/bootstrap/resize, and enforced apply-then-persist with rollback on `window_set_mode` and tray toggles.
+- **Core, Sync, MCP & CLI Hardening:**
+  - Captured initial SQLite `data_version` before spawning the `ObsidianMirror` thread, surfaced `obsidianSyncStatus.lastError` in the mirror and Settings Backup/Sync tab, routed `hud` CLI `--json` error payloads cleanly to `stdout` (leaving `stderr` empty unless stdout fails, while keeping non-JSON errors on `stderr`), and hardened subtask/MCP validation edge cases.
+- **Frontend State Safety & Undo Reliability:**
+  - Added monotonic sequence guards across window and settings mutations, preserved full auto-complete undo state on failed or null `undoLastComplete`, keyed `UndoToast` timers strictly on `taskId` / `expiresAt`, and reset `useWindowHeightSync` cached height on HUD mode switches.
+
+### Security
+
+- Added regression test coverage enforcing hidden startup (`visible: false`), strict Content Security Policy (`object-src/base-uri/form-action/frame-src 'none'`), and Windows bundle targets (`nsis`, `msi`).
+- Updated `zbus` in `Cargo.lock` for `RUSTSEC-2026-0752`, bumped `rusqlite` from `0.41.1` to `0.44.0`, and bumped `notify` from `8.2.2` to `9.0.1`.
+
+### Changed
+
+- **Frontend Modularity & Performance:**
+  - Split `useHudStore` into focused domain slices (`projects`, `tasks`, `activity`, `windowSettings`, `sync`) and split `SettingsPopover` into modular tab components with memoized `TaskQueue` / `DoneSection` rows.
+- **Verification & Test Coverage:**
+  - Expanded automated test coverage to **123 frontend Vitest tests** (15 test files) and **167 Rust workspace tests** (`src-tauri`: 56, `taskhud-core`: 71 unit + 7 E2E, `taskhud-cli`: 13 unit + 5 E2E, `taskhud-mcp`: 11 unit + 4 E2E) — **290 total tests**.
+
 ## [1.5.0] - 2027-01-01
 
 Reliability, multi-DPI Windows shell, frontend state safety, MCP/CLI hardening, and supply-chain security release.
