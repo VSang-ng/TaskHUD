@@ -24,7 +24,16 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type KeyboardEvent,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { HUD_LIMITS } from '../../lib/constants';
 import type { TaskDto } from '../../types/hud';
 
@@ -48,6 +57,14 @@ export interface TaskQueueProps {
   onReorder: (orderedOpenIds: string[]) => void;
 }
 
+const POINTER_SENSOR_OPTIONS = {
+  activationConstraint: { distance: 5 },
+};
+
+const KEYBOARD_SENSOR_OPTIONS = {
+  coordinateGetter: sortableKeyboardCoordinates,
+};
+
 function buildOrderedOpenIds(
   openTasks: TaskDto[],
   nextActionId: string | null,
@@ -61,20 +78,46 @@ function buildOrderedOpenIds(
 
 interface SortableTaskRowProps {
   task: TaskDto;
-  index: number;
-  totalCount: number;
+  canMoveUp: boolean;
+  canMoveDown: boolean;
+  showMoveControls: boolean;
   onToggleDone: (taskId: string, isDone: boolean) => void;
   onPinAsNext: (taskId: string) => void;
   onUpdateTitle: (taskId: string, title: string) => void;
   onDelete: (taskId: string) => void;
   onOpenDetail?: (taskId: string) => void;
-  onMoveByOffset: (index: number, offset: -1 | 1) => void;
+  onMoveByOffset: (taskId: string, offset: -1 | 1) => void;
 }
 
-function SortableTaskRow({
+function areSortableTaskRowPropsEqual(
+  prev: SortableTaskRowProps,
+  next: SortableTaskRowProps,
+): boolean {
+  const isSameTask =
+    prev.task === next.task ||
+    (prev.task.id === next.task.id &&
+      prev.task.title === next.task.title &&
+      prev.task.description === next.task.description);
+
+  return (
+    isSameTask &&
+    prev.canMoveUp === next.canMoveUp &&
+    prev.canMoveDown === next.canMoveDown &&
+    prev.showMoveControls === next.showMoveControls &&
+    prev.onToggleDone === next.onToggleDone &&
+    prev.onPinAsNext === next.onPinAsNext &&
+    prev.onUpdateTitle === next.onUpdateTitle &&
+    prev.onDelete === next.onDelete &&
+    prev.onOpenDetail === next.onOpenDetail &&
+    prev.onMoveByOffset === next.onMoveByOffset
+  );
+}
+
+const SortableTaskRow = memo(function SortableTaskRow({
   task,
-  index,
-  totalCount,
+  canMoveUp,
+  canMoveDown,
+  showMoveControls,
   onToggleDone,
   onPinAsNext,
   onUpdateTitle,
@@ -96,8 +139,10 @@ function SortableTaskRow({
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setDraftTitle(task.title);
-  }, [task.title]);
+    if (isEditing) {
+      setDraftTitle(task.title);
+    }
+  }, [isEditing, task.title]);
 
   useEffect(() => {
     if (isEditing && inputRef.current) {
@@ -141,8 +186,6 @@ function SortableTaskRow({
     transition,
   };
 
-  const canMoveUp = index > 0;
-  const canMoveDown = index < totalCount - 1;
   const hasDescription = task.description.trim().length > 0;
 
   return (
@@ -252,14 +295,14 @@ function SortableTaskRow({
             <Pencil className="h-[10.5px] w-[10.5px]" aria-hidden="true" />
           </button>
 
-          {totalCount > 1 ? (
+          {showMoveControls ? (
             <>
               <button
                 type="button"
                 disabled={!canMoveUp}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onMoveByOffset(index, -1);
+                  onMoveByOffset(task.id, -1);
                 }}
                 title="Move up"
                 aria-label={`Move up: ${task.title}`}
@@ -273,7 +316,7 @@ function SortableTaskRow({
                 disabled={!canMoveDown}
                 onClick={(e) => {
                   e.stopPropagation();
-                  onMoveByOffset(index, 1);
+                  onMoveByOffset(task.id, 1);
                 }}
                 title="Move down"
                 aria-label={`Move down: ${task.title}`}
@@ -300,9 +343,9 @@ function SortableTaskRow({
       ) : null}
     </div>
   );
-}
+}, areSortableTaskRowPropsEqual);
 
-export function TaskQueue({
+export const TaskQueue = memo(function TaskQueue({
   tasks,
   nextActionId,
   onToggleDone,
@@ -317,47 +360,97 @@ export function TaskQueue({
     () => openTasks.filter((task) => task.id !== nextActionId),
     [openTasks, nextActionId],
   );
-  const queueIds = useMemo(() => queueTasks.map((task) => task.id), [queueTasks]);
-
-  const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: { distance: 5 },
-    }),
-    useSensor(KeyboardSensor, {
-      coordinateGetter: sortableKeyboardCoordinates,
-    }),
+  const queueIdsKey = JSON.stringify(queueTasks.map((task) => task.id));
+  const queueIds = useMemo<string[]>(
+    () => JSON.parse(queueIdsKey) as string[],
+    [queueIdsKey],
   );
 
-  const handleDragEnd = (event: DragEndEvent) => {
+  const latestReorderStateRef = useRef({
+    openTasks,
+    nextActionId,
+    queueIds,
+    onReorder,
+  });
+
+  useLayoutEffect(() => {
+    latestReorderStateRef.current = {
+      openTasks,
+      nextActionId,
+      queueIds,
+      onReorder,
+    };
+  }, [openTasks, nextActionId, queueIds, onReorder]);
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, POINTER_SENSOR_OPTIONS),
+    useSensor(KeyboardSensor, KEYBOARD_SENSOR_OPTIONS),
+  );
+
+  const handleDragEnd = useCallback((event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) {
       return;
     }
 
-    const oldIndex = queueIds.indexOf(String(active.id));
-    const newIndex = queueIds.indexOf(String(over.id));
+    const {
+      openTasks: currentOpenTasks,
+      nextActionId: currentNextActionId,
+      queueIds: currentQueueIds,
+      onReorder: currentOnReorder,
+    } = latestReorderStateRef.current;
+
+    const oldIndex = currentQueueIds.indexOf(String(active.id));
+    const newIndex = currentQueueIds.indexOf(String(over.id));
     if (oldIndex === -1 || newIndex === -1) {
       return;
     }
 
-    const reorderedQueueIds = arrayMove(queueIds, oldIndex, newIndex);
-    onReorder(buildOrderedOpenIds(openTasks, nextActionId, reorderedQueueIds));
-  };
+    const reorderedQueueIds = arrayMove(currentQueueIds, oldIndex, newIndex);
+    currentOnReorder(
+      buildOrderedOpenIds(
+        currentOpenTasks,
+        currentNextActionId,
+        reorderedQueueIds,
+      ),
+    );
+  }, []);
 
-  const handleMoveByOffset = (index: number, offset: -1 | 1) => {
-    const targetIndex = index + offset;
-    if (targetIndex < 0 || targetIndex >= queueIds.length) {
+  const handleMoveByOffset = useCallback((taskId: string, offset: -1 | 1) => {
+    const {
+      openTasks: currentOpenTasks,
+      nextActionId: currentNextActionId,
+      queueIds: currentQueueIds,
+      onReorder: currentOnReorder,
+    } = latestReorderStateRef.current;
+
+    const index = currentQueueIds.indexOf(taskId);
+    if (index === -1) {
       return;
     }
-    const reorderedQueueIds = arrayMove(queueIds, index, targetIndex);
-    onReorder(buildOrderedOpenIds(openTasks, nextActionId, reorderedQueueIds));
-  };
+
+    const targetIndex = index + offset;
+    if (targetIndex < 0 || targetIndex >= currentQueueIds.length) {
+      return;
+    }
+
+    const reorderedQueueIds = arrayMove(currentQueueIds, index, targetIndex);
+    currentOnReorder(
+      buildOrderedOpenIds(
+        currentOpenTasks,
+        currentNextActionId,
+        reorderedQueueIds,
+      ),
+    );
+  }, []);
+
+  const showMoveControls = queueTasks.length > 1;
 
   return (
     <section aria-label="Up Next queue" className="flex flex-col gap-1.5">
       <div className="hud-tabular flex items-center justify-between px-[2px] pt-[2px] text-[10px] font-semibold uppercase tracking-[0.07em] text-[var(--text-muted)]">
         <span>Up Next ({queueTasks.length})</span>
-        {queueTasks.length > 1 ? (
+        {showMoveControls ? (
           <span className="font-mono font-normal normal-case tracking-normal">
             Drag to reorder
           </span>
@@ -376,8 +469,9 @@ export function TaskQueue({
                 <SortableTaskRow
                   key={task.id}
                   task={task}
-                  index={idx}
-                  totalCount={queueTasks.length}
+                  canMoveUp={idx > 0}
+                  canMoveDown={idx < queueTasks.length - 1}
+                  showMoveControls={showMoveControls}
                   onToggleDone={onToggleDone}
                   onPinAsNext={onPinAsNext}
                   onUpdateTitle={onUpdateTitle}
@@ -396,4 +490,4 @@ export function TaskQueue({
       ) : null}
     </section>
   );
-}
+});
