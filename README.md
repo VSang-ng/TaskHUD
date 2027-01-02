@@ -14,7 +14,7 @@
 
 *Pin your active project, single **Next Action**, and `path:line` **Context Note** right over your IDE — zero Alt+Tab, zero cloud, zero telemetry.*
 
-[Why TaskHUD?](#why-taskhud) · [Features](#key-features-v140) · [CLI (`hud`)](#companion-cli-hud) · [MCP Server](#local-mcp-server-taskhud-mcp) · [Shortcuts](#keyboard-shortcuts) · [Installation](#installation--build-from-source) · [Changelog](./CHANGELOG.md)
+[Why TaskHUD?](#why-taskhud) · [Features](#key-features-v160) · [CLI (`hud`)](#companion-cli-hud) · [MCP Server](#local-mcp-server-taskhud-mcp) · [Shortcuts](#keyboard-shortcuts) · [Installation](#installation--build-from-source) · [Changelog](./CHANGELOG.md)
 
 </div>
 
@@ -59,27 +59,27 @@ Active Project  ──▶  Single Next Action  ──▶  Context Note (src/auth
 
 ---
 
-## Key Features (v1.4.0)
+## Key Features (v1.6.0)
 
-- **Unified `400px` Tactical Obsidian HUD:** Seamless roll-up between **Mini Pill (`400 × 46 px`)** and **Expanded Card (`400px` adaptive height)** with zero horizontal jump and multi-monitor safe coordinate clamping.
+- **Unified `400px` Tactical Obsidian HUD:** Seamless roll-up between **Mini Pill (`400 × 46 px`)** and **Expanded Card (`400px` adaptive height)** with zero horizontal jump, mixed-DPI physical coordinate persistence, and `Monitor::work_area()` clamping.
 - **Background-Only Alpha (`40%–100%`):** Adjust HUD backdrop translucency to read code behind the window while keeping typography at crisp `100%` opacity.
-- **Atomic Next Action & 4s Undo:** Every project highlights exactly one Next Action — either explicitly pinned (`Pin as Next`, enforced by a SQLite partial unique index) or automatically promoted from top open task (`Auto · Top #1`). Completing a task triggers a **4-second Undo toast (`Ctrl+Z`)** that restores both task state and its `Pinned` flag.
-- **Task Descriptions & In-Place `400px` Task Detail View:** Click any task across **Next Action Hero**, **Up Next**, or **Done** to open an in-place `400px` detail view (zero width jump). Read or edit full multi-line titles and up to **4,000-character descriptions** with `400ms` debounced auto-save, 1-click Copy, Pin/Complete/Delete actions, and `Esc` to return. Capture notes immediately via the optional description toggle in Quick Add, `hud add --desc`, or Markdown `  > ` indented blockquotes.
-- **Context Breadcrumb (`path:line`):** Monospace "where I left off" note with `400ms` debounced auto-save and **1-click Copy** (extracts `file:line` references for instant paste into your editor's Quick Open, or copies the full note).
-- **Taskbar Icon & In-HUD Quit:** Visible in the Windows Taskbar by default for effortless `Alt+Tab` and taskbar switching, with a **Show Icon in Taskbar** toggle and a direct **Quit TaskHUD** button right inside Settings (in addition to the System Tray menu).
-- **Focus-Safe Global Hotkeys & Ghost Click-Through Mode:**
+- **Atomic Next Action, 1-Level Subtasks & 4s Undo:** Every project highlights exactly one root Next Action — explicitly pinned (`Pin as Next`, enforced by a SQLite partial unique index) or automatically promoted (`Auto · Top #1`). Break down root tasks into strict 1-level subtasks (with inline management in `TaskDetailView` and progress pills); completing the last open subtask auto-completes its parent, and the **4-second Undo toast (`Ctrl+Z`)** restores both child/parent states and `Pinned` flags atomically.
+- **Task Descriptions & In-Place `400px` Task Detail View:** Click any task across **Next Action Hero**, **Up Next**, or **Done** to open an in-place `400px` detail view (zero width jump). Read or edit full multi-line titles, 1-level subtasks, and up to **4,000-character descriptions** with `400ms` debounced auto-save, 1-click Copy, Pin/Complete/Delete actions, and `Esc` to return.
+- **Context Breadcrumb (`path:line`) & Activity Log Drawer:** Monospace "where I left off" note with `400ms` debounced auto-save and **1-click Copy** (extracts `file:line` references for instant paste into your editor's Quick Open, or copies the full note), plus a per-project **Activity Log Drawer** tracking manual notes, auto-completions, and AI IDE updates.
+- **Opt-In Minimal Focus Timer:** Strictly off by default; start a `15m / 25m / 50m` session from `ExpandedCard` and track progress via a silent `2px` Signal Amber hairline bar along the bottom edge of `MiniPill` (`400 × 46 px` preserved, zero OS popups or focus steal).
+- **Focus-Safe Global Hotkeys, Quick Capture Modifiers & Ghost Click-Through Mode:**
   - `Ctrl+Alt+H` shows/hides the HUD via Win32 `SW_SHOWNOACTIVATE` so it **never steals keyboard focus** from your IDE.
-  - `Ctrl+Alt+Space` opens the in-place `400px` **Quick Switcher & Quick Capture** (`+ <task>`), remembers the previous foreground `HWND`, and restores focus back to your editor on `Enter` / `Esc`.
+  - `Ctrl+Alt+Space` opens the in-place `400px` **Quick Switcher & Quick Capture** (`+ <task>`, `+ !task` to pin immediately as Next Action, `+ @project task` to capture into another project without switching), remembers the previous foreground `HWND`, and restores focus back to your editor on `Enter` / `Esc`.
   - `Ctrl+Alt+G` toggles **Ghost Click-Through Mode** (`WS_EX_TRANSPARENT`) so clicks and scrolling pass through to windows underneath — automatically suspending whenever Quick Switcher opens so you can never get locked out.
-  - All three global hotkeys are live-rebindable without restarting, with soft OS-conflict warnings instead of crashes.
-- **Companion CLI (`hud`) with Live `< 500ms` Sync:** Manage projects, Next Actions, task descriptions (`--desc`), context notes, and backups directly from your terminal; the desktop HUD polls SQLite `PRAGMA data_version` (`300ms`) and refreshes automatically in under `500ms`.
-- **Local MCP Server (`taskhud-mcp`):** Zero-network `stdio` JSON-RPC 2.0 server exposing **6 safe tools** (`list_projects`, `get_next_action`, `complete_task`, `add_task`, `update_task`, `update_context`) so Claude Code, Cursor, or Antigravity can read your Next Action and descriptions, complete or update tasks, add tasks with descriptions, and record your leaving-off Context Note.
-- **Obsidian / Markdown 2-Way Mirror & Validated Backup:** Bi-directional `.md` vault sync powered by `notify` (`400ms` debounce + FNV-1a content-hash echo-loop guard) with `  > ` indented blockquote support for task descriptions, plus schema-validated JSON and Markdown export/import.
+  - All three global hotkeys are transactionally live-rebindable with rollback on OS conflict.
+- **Companion CLI (`hud`) with Live `< 500ms` Sync:** Manage projects, Next Actions, 1-level subtasks (`hud sub`), workspace bindings (`hud bind`), activity logs (`hud log`), task descriptions (`--desc`), context notes, AI IDE MCP snippets (`hud setup-agent`), and backups directly from your terminal; the desktop HUD watches SQLite `PRAGMA data_version` (`300ms` visible / `2000ms` hidden) via a dedicated read-only connection.
+- **Local MCP Server (`taskhud-mcp`, 12 Tools):** Zero-network `stdio` JSON-RPC 2.0 server exposing **12 safe tools** with workspace auto-bind resolution, safe unbound `workspace_path` rejection, `clientInfo.name` activity source attribution, and `expected_project_id` write guards for Claude Code, Codex, Cursor, or Antigravity.
+- **Obsidian / Markdown 2-Way Mirror & Validated Backup:** Bi-directional `.md` vault sync with persistent **3-way hash reconciliation (`obsidian_sync_state`)**, non-destructive `*.conflict.md` copies, `.taskhud-archive/` deletion archiving, `  > ` task descriptions, and lossless 1-level indented subtask round-trips, plus schema-validated JSON (v2, backward-compatible with v1) and Markdown export/import.
 - **Ultra-Light Footprint, Test Coverage & Strict Offline Security:**
-  - **~2.4 MB** NSIS installer / **~3.3 MB** MSI installer
-  - **~1.5 MB** `hud` CLI binary / **~1.4 MB** `taskhud-mcp` binary
-  - **71 passing automated Rust workspace tests** across `taskhud-core`, `taskhud-cli`, `taskhud-mcp`, and `src-tauri` (`cargo test --workspace`)
-  - Strict offline Content Security Policy (`default-src 'self'`), single-instance lock, Windows Autostart toggle, and zero telemetry.
+  - **~2.6 MB** NSIS installer / **~3.6 MB** MSI installer
+  - **~1.8 MB** `hud` CLI binary / **~1.8 MB** `taskhud-mcp` binary
+  - **290 passing automated tests** (**123** frontend Vitest tests + **167** Rust workspace unit, integration & E2E tests)
+  - Hidden anti-flash startup (`visible: false`), strict offline Content Security Policy (`default-src 'self'`, `object-src/base-uri/form-action/frame-src 'none'`), minimal WebView2 capabilities, flush-before-quit handshake, single-instance lock, Windows Autostart toggle, and zero telemetry.
 
 ---
 
@@ -96,10 +96,30 @@ hud next
 hud add "Fix refresh_token mutex race condition"
 hud add "Fix refresh_token mutex race condition" --desc "Guard token refresh path in src/auth/token.rs:124"
 
-# List open tasks in the active project
+# List open tasks in the active or cwd-bound project (with optional subtasks / done)
 hud list
+hud list --subtasks --cwd
 
-# Pin an open task as Next Action (by 1-based index or ID prefix)
+# Bind, inspect, or clear workspace_path on the active project
+hud bind
+hud bind D:\Projects\TaskHUD
+hud bind --show
+hud bind --clear
+
+# Create or list 1-level subtasks under a root task (min 4-char parent ID prefix)
+hud sub a1b2c3 "Add migration regression tests"
+hud sub list a1b2c3
+
+# Show or append project activity logs
+hud log --limit 10
+hud log "Completed schema v4 migration and verified tests"
+
+# Print MCP configuration snippet & AI IDE workflow instructions
+hud setup-agent claude
+hud setup-agent codex
+hud setup-agent antigravity
+
+# Pin an open root task as Next Action (by 1-based index or 4+ char ID prefix)
 hud pin 2
 
 # Mark current Next Action (or matching ID prefix) as done
@@ -131,20 +151,26 @@ hud next --json
 
 `taskhud-mcp` speaks **Model Context Protocol (JSON-RPC 2.0 over `stdio`)** directly against your local `taskhud.db` — no HTTP port, no API key, no cloud relay.
 
-### Exposed Tools (6)
+### Exposed Tools (12)
 
 | Tool | Description |
 |---|---|
-| `list_projects` | List projects with active project ID, status filter (`active` / `paused` / `done`), context notes, task counts, and current Next Action. |
-| `get_next_action` | Fetch summary, current Next Action, context note, and open task queue (including task descriptions) for the active (or specified) project. |
-| `complete_task` | Mark a task (or the active project's current Next Action) done and return the newly promoted Next Action. |
-| `add_task` | Create a new open task in the active (or specified) project with an optional `description` (up to 4,000 chars) and optional `pin_as_next: true`. |
+| `list_projects` | List projects with active project ID, status filter (`active` / `paused` / `done`), `workspacePath`, context notes, task counts, and current Next Action. Supports read-only `workspace_path` lookup. |
+| `ensure_project` | Idempotently resolve the project bound to `workspace_path`, or create and bind a new project if none is bound yet. |
+| `bind_project_workspace` | Explicitly bind a workspace directory path to an existing project, or clear the binding with `workspace_path: null`. |
+| `get_next_action` | Fetch summary, current Next Action, context note, and open task queue (including task descriptions) for the bound workspace, explicit project, or active project. |
+| `get_project_tasks` | Read-only overview of a bound workspace or project: `contextNote`, `nextAction`, open root tasks with nested 1-level subtasks and descriptions, plus optional completed tasks and recent activity logs. |
+| `add_task` | Create a new open root task or 1-level subtask (`parent_task_id`) with an optional `description` (up to 4,000 chars) and optional `pin_as_next: true` (root tasks only). |
+| `break_down_task` | Atomically break down an existing root task into 1-level subtasks in a single transaction and record an activity log entry. |
 | `update_task` | Update an existing task's `title` and/or detailed `description` notes (up to 4,000 chars; empty string clears). |
+| `complete_task` | Mark a task or subtask done (auto-completing the parent when its last open subtask finishes) and return the newly promoted Next Action. |
 | `update_context` | Save where you or the AI agent left off (up to 500 chars, or empty string to clear). |
+| `log_activity` | Record a project activity log entry (auto-attributing `source` from MCP `clientInfo.name` when omitted). |
+| `get_project_log` | Read-only query of recent `activity_logs` for a bound workspace or project, returning both structured entries and formatted Markdown. |
 
-### Configuration (Claude Code / Cursor / Antigravity)
+### Configuration (Claude Code / Codex / Cursor / Antigravity)
 
-Build `taskhud-mcp` (see [Build from Source](#installation--build-from-source)) and point your MCP client to the binary:
+Run `hud setup-agent <claude|codex|antigravity>` to print ready-to-paste config and workflow instructions, or point your MCP client directly to the binary:
 
 ```json
 {
@@ -171,10 +197,10 @@ View `taskhud-mcp` on [Glama MCP Servers](https://glama.ai/mcp/servers/VSang-ng/
 
 ## Obsidian / Markdown 2-Way Mirror
 
-Enable Obsidian Mirror in TaskHUD Settings by selecting a folder inside your Obsidian vault (or any Git-tracked notes directory). Each project maps to a clean `.md` file with YAML frontmatter (`id`, `name`, `status`, `color`, `context_note`), standard Markdown task checklists (`- [ ]` / `- [x]`) with a Next Action marker, and optional multi-line task descriptions formatted as `  > ` indented blockquotes beneath each task item.
+Enable Obsidian Mirror in TaskHUD Settings by selecting a folder inside your Obsidian vault (or any Git-tracked notes directory). Each project maps to a clean `.md` file with YAML frontmatter (`id`, `name`, `status`, `color`, `context_note`), standard Markdown task checklists (`- [ ]` / `- [x]`) with a Next Action marker, 1-level indented subtasks, and optional multi-line task descriptions formatted as `  > ` indented blockquotes beneath each task item. (`workspace_path` and `activity_logs` remain local to SQLite and are not written to `.md` notes.)
 
-- File edits in Obsidian are watched via `notify` with a **`400ms` debounce** and merged into SQLite WAL.
-- Changes in the HUD, `hud` CLI, or `taskhud-mcp` are written back to Markdown.
+- File edits in Obsidian are watched via `notify` with a **`400ms` debounce** and reconciled using persistent **3-way hash tracking (`obsidian_sync_state`)** with non-destructive `*.conflict.md` conflict copies and `.taskhud-archive/` archiving on project deletion.
+- Changes in the HUD, `hud` CLI, or `taskhud-mcp` are written back atomically (temp file + `sync_all` + rename).
 - Deterministic **64-bit FNV-1a content hashing** prevents echo loops when either side writes.
 
 ---
@@ -197,7 +223,9 @@ Enable Obsidian Mirror in TaskHUD Settings by selecting a folder inside your Obs
 | `↑` / `↓` | Quick Switcher | Navigate projects |
 | `Enter` | Quick Switcher / Quick Add | Switch project or capture task |
 | `+ <task title>` + `Enter` | Quick Switcher | Quick-capture a task into the active project & restore focus |
-| `Esc` | Quick Switcher / Task Detail View | Close switcher (restoring previous foreground window) or return from Task Detail View |
+| `+ !<task title>` + `Enter` | Quick Switcher | Quick-capture a task and immediately pin it as Next Action |
+| `+ @<project> <task>` + `Enter` | Quick Switcher | Quick-capture a task into a matching project without switching active project |
+| `Esc` | Quick Switcher / Task Detail / Activity Drawer | Close active modal/drawer or return from Task Detail View |
 
 ---
 
@@ -228,11 +256,13 @@ Download the latest Windows installer (`TaskHUD_*_x64-setup.exe` or `.msi`) and 
 # 1. Install frontend dependencies
 pnpm install
 
-# 2. Type-check and build frontend
+# 2. Type-check, lint, test, and build frontend (123 Vitest tests)
 pnpm typecheck
+pnpm lint
+pnpm test
 pnpm build
 
-# 3. Run the Rust workspace test suite (71 inline tests)
+# 3. Run the Rust workspace test suite (167 tests)
 cargo test --workspace
 
 # 4. Build Desktop HUD installers (NSIS .exe & MSI in target/release/bundle/)
@@ -269,9 +299,9 @@ Set the `TASKHUD_DATA_DIR` environment variable to override this location for po
 ```text
 TaskHUD/
 ├── crates/
-│   ├── taskhud-core/        # Shared domain DTOs, SQLite WAL v2 & migrations, repos, JSON/MD backup & Obsidian mirror
-│   ├── taskhud-cli/         # Companion `hud` CLI binary (~1.5 MB)
-│   └── taskhud-mcp/         # Local stdio JSON-RPC 2.0 MCP Server (`taskhud-mcp`, ~1.4 MB)
+│   ├── taskhud-core/        # Shared domain DTOs, SQLite WAL v4 & migrations, repos, JSON/MD backup & 3-way Obsidian mirror
+│   ├── taskhud-cli/         # Companion `hud` CLI binary (~1.8 MB)
+│   └── taskhud-mcp/         # Local stdio JSON-RPC 2.0 MCP Server (`taskhud-mcp`, 12 tools, ~1.8 MB)
 ├── src-tauri/               # Tauri v2 desktop shell: frameless Win32 windowing, tray, hotkeys, DB watcher, IPC commands
 ├── src/                     # React 19 + TypeScript + Tailwind v4 + Zustand + @dnd-kit Tactical Obsidian UI
 └── docs/assets/             # High-DPI showcase screenshots for README
