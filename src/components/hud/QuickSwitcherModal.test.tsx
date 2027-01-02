@@ -114,7 +114,11 @@ describe('QuickSwitcherModal', () => {
 
     await waitFor(() => {
       expect(onQuickCapture).toHaveBeenCalledTimes(1);
-      expect(onQuickCapture).toHaveBeenCalledWith('Buy milk');
+      expect(onQuickCapture).toHaveBeenCalledWith({
+        title: 'Buy milk',
+        projectId: 'proj-active',
+        pinAsNext: false,
+      });
       expect(onClose).toHaveBeenCalledWith(true);
     });
   });
@@ -242,5 +246,115 @@ describe('QuickSwitcherModal', () => {
     );
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('captures + !task with Pin as Next badge and pinAsNext = true', async () => {
+    const user = userEvent.setup();
+    const onQuickCapture = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+
+    render(
+      <QuickSwitcherModal
+        open={true}
+        projects={SAMPLE_PROJECTS}
+        activeProjectId="proj-active"
+        onSelectProject={vi.fn()}
+        onQuickCapture={onQuickCapture}
+        onClose={onClose}
+      />,
+    );
+
+    const input = screen.getByRole('textbox', {
+      name: 'Switch project or type + task title to quick capture',
+    });
+    await user.type(input, '+ !Fix prod crash');
+    expect(screen.getAllByText('Pin as Next').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('↵ Pin Next')).toBeInTheDocument();
+
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(onQuickCapture).toHaveBeenCalledWith({
+        title: 'Fix prod crash',
+        projectId: 'proj-active',
+        pinAsNext: true,
+      });
+      expect(onClose).toHaveBeenCalledWith(true);
+    });
+  });
+
+  it('routes + @beta Fix auth to paused project without switching active project', async () => {
+    const user = userEvent.setup();
+    const onQuickCapture = vi.fn().mockResolvedValue(undefined);
+    const onSelectProject = vi.fn();
+
+    render(
+      <QuickSwitcherModal
+        open={true}
+        projects={SAMPLE_PROJECTS}
+        activeProjectId="proj-active"
+        onSelectProject={onSelectProject}
+        onQuickCapture={onQuickCapture}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByRole('textbox', {
+      name: 'Switch project or type + task title to quick capture',
+    });
+    await user.type(input, '+ @beta !Fix auth');
+    expect(screen.getByText('Beta Mobile')).toBeInTheDocument();
+    expect(screen.getByText('Paused')).toBeInTheDocument();
+    expect(screen.getByText('keeps Alpha API active')).toBeInTheDocument();
+
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(onQuickCapture).toHaveBeenCalledWith({
+        title: 'Fix auth',
+        projectId: 'proj-paused',
+        pinAsNext: true,
+      });
+      expect(onSelectProject).not.toHaveBeenCalled();
+    });
+  });
+
+  it('falls back safely to literal text on ambiguous @query and supports clicking a candidate chip', async () => {
+    const user = userEvent.setup();
+    const onQuickCapture = vi.fn().mockResolvedValue(undefined);
+    const twoProjects = [
+      makeProject({ id: 'p-1', name: 'Alpha API', status: 'active' }),
+      makeProject({ id: 'p-2', name: 'API Gateway', status: 'paused' }),
+    ];
+
+    render(
+      <QuickSwitcherModal
+        open={true}
+        projects={twoProjects}
+        activeProjectId="p-1"
+        onSelectProject={vi.fn()}
+        onQuickCapture={onQuickCapture}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const input = screen.getByRole('textbox', {
+      name: 'Switch project or type + task title to quick capture',
+    });
+    await user.type(input, '+ @api Fix auth');
+    expect(
+      screen.getByText(/Ambiguous "@api" — capturing literally in Alpha API/),
+    ).toBeInTheDocument();
+
+    // Clicking candidate chip disambiguates to API Gateway and routes cleanly.
+    await user.click(screen.getByRole('button', { name: 'API Gateway' }));
+    expect(input).toHaveValue('+ @"API Gateway" Fix auth');
+
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(onQuickCapture).toHaveBeenCalledWith({
+        title: 'Fix auth',
+        projectId: 'p-2',
+        pinAsNext: false,
+      });
+    });
   });
 });

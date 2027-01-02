@@ -160,6 +160,7 @@ export interface HudStoreState {
     title: string,
     projectId?: string,
     description?: string,
+    options?: { pinAsNext?: boolean },
   ) => Promise<TaskDto | null>;
   updateTaskTitle: (id: string, title: string) => Promise<TaskDto | null>;
   updateTaskDetails: (input: TaskUpdateDetailsInput) => Promise<TaskDto | null>;
@@ -468,7 +469,12 @@ export const useHudStore = create<HudStoreState>((set, get) => {
     });
   },
 
-  createTask: async (title: string, projectId?: string, description?: string) => {
+  createTask: async (
+    title: string,
+    projectId?: string,
+    description?: string,
+    options?: { pinAsNext?: boolean },
+  ) => {
     const targetProjectId = projectId ?? get().settings.activeProjectId;
     if (!targetProjectId) {
       set({
@@ -479,6 +485,8 @@ export const useHudStore = create<HudStoreState>((set, get) => {
       });
       return null;
     }
+
+    const pinAsNext = options?.pinAsNext === true;
 
     return runLocalMutation(async () => {
       try {
@@ -517,7 +525,52 @@ export const useHudStore = create<HudStoreState>((set, get) => {
           };
         });
 
-        return created;
+        if (!pinAsNext) {
+          return created;
+        }
+
+        try {
+          const pinnedTasks = await ipc.taskPinAsNext({ id: created.id });
+          const pinnedTask =
+            pinnedTasks.find((task) => task.id === created.id) ?? {
+              ...created,
+              isPinnedNext: true,
+            };
+
+          set((state) => {
+            if (targetProjectId === state.settings.activeProjectId) {
+              return {
+                error: null,
+                activeTasks: pinnedTasks,
+                projects: syncProjectSummaryFromTasks(
+                  state.projects,
+                  targetProjectId,
+                  pinnedTasks,
+                ),
+              };
+            }
+
+            return {
+              error: null,
+              projects: syncProjectSummaryFromTasks(
+                state.projects,
+                targetProjectId,
+                pinnedTasks,
+              ),
+            };
+          });
+
+          return pinnedTask;
+        } catch (pinErr: unknown) {
+          const normalized = normalizeIpcError(pinErr);
+          set({
+            error: {
+              code: normalized.code,
+              message: `Task created, but pinning as Next Action failed: ${normalized.message}`,
+            },
+          });
+          return created;
+        }
       } catch (err: unknown) {
         set({ error: normalizeIpcError(err) });
         return null;

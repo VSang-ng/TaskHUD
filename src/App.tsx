@@ -6,7 +6,10 @@ import { ExpandedCard } from './components/hud/ExpandedCard';
 import { MiniPill } from './components/hud/MiniPill';
 import { NextActionHero } from './components/hud/NextActionHero';
 import { QuickAddInput } from './components/hud/QuickAddInput';
-import { QuickSwitcherModal } from './components/hud/QuickSwitcherModal';
+import {
+  QuickSwitcherModal,
+  type QuickCapturePayload,
+} from './components/hud/QuickSwitcherModal';
 import { TaskDetailView } from './components/hud/TaskDetailView';
 import { TaskQueue } from './components/hud/TaskQueue';
 import { UndoToast } from './components/hud/UndoToast';
@@ -348,6 +351,18 @@ export default function App() {
     [createTask],
   );
 
+  const handleQuickCapture = useCallback(
+    async ({ title, projectId, pinAsNext }: QuickCapturePayload) => {
+      const created = await createTask(title, projectId, undefined, {
+        pinAsNext,
+      });
+      if (!created) {
+        throw new Error('Failed to create task.');
+      }
+    },
+    [createTask],
+  );
+
   const handleUndo = useCallback(() => {
     void undoLastComplete();
   }, [undoLastComplete]);
@@ -448,7 +463,7 @@ export default function App() {
           projects={projects}
           activeProjectId={settings.activeProjectId}
           onSelectProject={handleSelectProject}
-          onQuickCapture={handleCreateTaskOrThrow}
+          onQuickCapture={handleQuickCapture}
           onClose={handleCloseSwitcher}
         />
       ) : selectedTask ? (

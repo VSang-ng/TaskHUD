@@ -1,15 +1,22 @@
-import { Plus, Search } from 'lucide-react';
+import { Plus, Search, Zap } from 'lucide-react';
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { useEscapeLayer } from '../../hooks/useEscapeLayer';
 import { HUD_LIMITS } from '../../lib/constants';
+import {
+  applyProjectCandidateToQuery,
+  evaluateQuickCapture,
+  type QuickCapturePayload,
+} from '../../lib/quickCaptureParser';
 import type { ProjectSummaryDto } from '../../types/hud';
+
+export type { QuickCapturePayload } from '../../lib/quickCaptureParser';
 
 export interface QuickSwitcherModalProps {
   open: boolean;
   projects: ProjectSummaryDto[];
   activeProjectId: string | null;
   onSelectProject: (projectId: string) => void;
-  onQuickCapture: (title: string) => Promise<void> | void;
+  onQuickCapture: (payload: QuickCapturePayload) => Promise<void> | void;
   onClose: (restoreFocus: boolean) => void;
 }
 
@@ -65,9 +72,30 @@ export function QuickSwitcherModal({
     [eligibleProjects],
   );
 
-  const trimmedStart = query.trimStart();
-  const isCaptureMode = trimmedStart.startsWith('+');
-  const captureTitle = isCaptureMode ? trimmedStart.slice(1).trim() : '';
+  const captureEval = useMemo(
+    () => evaluateQuickCapture(query, projects, activeProjectId),
+    [query, projects, activeProjectId],
+  );
+  const isCaptureMode = captureEval.parsed.isCaptureMode;
+  const resolvedTargetProject =
+    captureEval.resolution.kind === 'matched' ||
+    captureEval.resolution.kind === 'fallback_literal'
+      ? captureEval.resolution.project
+      : null;
+  const isRoutingToOtherProject =
+    resolvedTargetProject !== null &&
+    activeProject !== null &&
+    resolvedTargetProject.id !== activeProject.id;
+  const fallbackCandidates =
+    captureEval.resolution.kind === 'fallback_literal' &&
+    (captureEval.resolution.reason === 'ambiguous' ||
+      captureEval.resolution.reason === 'empty_query')
+      ? captureEval.resolution.candidates
+      : captureEval.resolution.kind === 'no_active_project' &&
+          (captureEval.resolution.reason === 'ambiguous' ||
+            captureEval.resolution.reason === 'empty_query')
+        ? captureEval.resolution.candidates
+        : [];
 
   const filteredProjects = useMemo(() => {
     if (isCaptureMode) {
@@ -104,29 +132,33 @@ export function QuickSwitcherModal({
 
   const submitQuickCapture = async () => {
     if (isSubmitting) return;
-    if (!activeProject) {
-      setCaptureError('No active project to add task to.');
-      return;
-    }
-    if (captureTitle.length === 0) {
-      setCaptureError('Type a task title after +.');
-      return;
-    }
-    if (captureTitle.length > HUD_LIMITS.TASK_TITLE_MAX) {
-      setCaptureError(`Task title must be at most ${HUD_LIMITS.TASK_TITLE_MAX} characters.`);
+    if (!captureEval.canSubmit || !resolvedTargetProject) {
+      setCaptureError(
+        captureEval.validationError ?? 'Type a task title after +.',
+      );
       return;
     }
 
     setCaptureError(null);
     setIsSubmitting(true);
     try {
-      await onQuickCapture(captureTitle);
+      await onQuickCapture({
+        title: captureEval.effectiveTitle,
+        projectId: resolvedTargetProject.id,
+        pinAsNext: captureEval.parsed.pinAsNext,
+      });
       onClose(true);
     } catch {
       setCaptureError('Failed to add task. Please try again.');
       setIsSubmitting(false);
       inputRef.current?.focus();
     }
+  };
+
+  const handlePickCandidateChip = (projectName: string) => {
+    setQuery((prev) => applyProjectCandidateToQuery(prev, projectName));
+    setCaptureError(null);
+    inputRef.current?.focus();
   };
 
   const handleSelect = (projectId: string) => {
@@ -253,56 +285,121 @@ export function QuickSwitcherModal({
         <div className="flex flex-col gap-2 p-2.5">
           <button
             type="button"
-            disabled={isSubmitting || !activeProject || captureTitle.length === 0}
+            disabled={isSubmitting || !captureEval.canSubmit}
             onClick={() => {
               void submitQuickCapture();
             }}
             className="flex w-full cursor-pointer items-start justify-between gap-2.5 rounded-[7px] border border-[rgba(245,158,11,0.32)] bg-[rgba(245,158,11,0.09)] px-2.5 py-2.5 text-left transition-colors hover:bg-[rgba(245,158,11,0.15)] disabled:cursor-not-allowed disabled:opacity-60"
           >
             <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#fbbf24]">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-[#fbbf24]">
                 <span>Quick Capture</span>
-                {activeProject ? (
+                {resolvedTargetProject ? (
                   <>
                     <span className="text-[var(--text-muted)]">→</span>
                     <span
                       className="inline-block h-[7px] w-[7px] shrink-0 rounded-full"
-                      style={{ backgroundColor: activeProject.color }}
+                      style={{ backgroundColor: resolvedTargetProject.color }}
                     />
                     <span className="truncate text-[var(--text-primary)]">
-                      {activeProject.name}
+                      {resolvedTargetProject.name}
                     </span>
+                    {resolvedTargetProject.status === 'paused' ? (
+                      <span className="shrink-0 rounded-[4px] border border-[rgba(255,255,255,0.10)] bg-[rgba(255,255,255,0.06)] px-[4px] py-[0.5px] font-mono text-[9px] font-medium text-[var(--text-secondary)]">
+                        Paused
+                      </span>
+                    ) : null}
                   </>
                 ) : (
                   <span className="text-[var(--danger)]">No active project</span>
                 )}
+                {captureEval.parsed.pinAsNext ? (
+                  <span className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] border border-[rgba(245,158,11,0.38)] bg-[rgba(245,158,11,0.18)] px-[5px] py-[1px] font-mono text-[9.5px] font-semibold text-[#fbbf24]">
+                    <Zap className="h-[9px] w-[9px] fill-current" aria-hidden="true" />
+                    <span>Pin as Next</span>
+                  </span>
+                ) : null}
               </div>
 
               <div className="truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                {captureTitle || (
+                {captureEval.effectiveTitle || (
                   <span className="text-[var(--text-muted)]">
-                    Type a task title and press Enter...
+                    Type a task title (optional ! to pin, @proj to route)...
                   </span>
                 )}
               </div>
+
+              {isRoutingToOtherProject && activeProject ? (
+                <div className="truncate font-mono text-[9.5px] text-[var(--text-secondary)]">
+                  keeps {activeProject.name} active
+                </div>
+              ) : null}
+
+              {captureEval.resolution.kind === 'fallback_literal' ? (
+                <div className="truncate font-mono text-[9.5px] text-[#fbbf24]/90">
+                  {captureEval.resolution.reason === 'ambiguous'
+                    ? `Ambiguous "@${captureEval.resolution.query}" — capturing literally in ${captureEval.resolution.project.name}`
+                    : captureEval.resolution.reason === 'empty_query'
+                      ? `Type project after @ (or capture literally in ${captureEval.resolution.project.name})`
+                      : captureEval.resolution.matchedDoneProjects.length > 0
+                        ? `"@${captureEval.resolution.query}" is archived — capturing literally in ${captureEval.resolution.project.name}`
+                        : `No project matches "@${captureEval.resolution.query}" — capturing literally in ${captureEval.resolution.project.name}`}
+                </div>
+              ) : null}
             </div>
 
             <span className="hud-tabular shrink-0 pt-0.5 font-mono text-[10px] text-[#fbbf24]">
-              {isSubmitting ? 'Adding...' : '↵ Add'}
+              {isSubmitting
+                ? captureEval.parsed.pinAsNext
+                  ? 'Pinning...'
+                  : 'Adding...'
+                : captureEval.parsed.pinAsNext
+                  ? '↵ Pin Next'
+                  : '↵ Add'}
             </span>
           </button>
+
+          {fallbackCandidates.length > 0 ? (
+            <div
+              className="flex flex-wrap items-center gap-1 px-0.5"
+              aria-label="Matching project suggestions"
+            >
+              {fallbackCandidates.slice(0, 4).map((candidate) => (
+                <button
+                  key={candidate.id}
+                  type="button"
+                  onClick={() => handlePickCandidateChip(candidate.name)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-[5px] border border-[rgba(255,255,255,0.10)] bg-[rgba(255,255,255,0.04)] px-1.5 py-0.5 text-[10.5px] text-[var(--text-primary)] transition-colors hover:border-[rgba(245,158,11,0.38)] hover:bg-[rgba(245,158,11,0.12)]"
+                >
+                  <span
+                    className="inline-block h-[6px] w-[6px] shrink-0 rounded-full"
+                    style={{ backgroundColor: candidate.color }}
+                    aria-hidden="true"
+                  />
+                  <span className="max-w-[120px] truncate">{candidate.name}</span>
+                </button>
+              ))}
+              {fallbackCandidates.length > 4 ? (
+                <span className="font-mono text-[9.5px] text-[var(--text-muted)]">
+                  +{fallbackCandidates.length - 4} more
+                </span>
+              ) : null}
+            </div>
+          ) : null}
 
           {captureError ? (
             <div className="px-1 text-[11px] text-[var(--danger)]">{captureError}</div>
           ) : (
             <div className="hud-tabular flex items-center justify-between px-1 font-mono text-[10px] text-[var(--text-muted)]">
               <span className="truncate">
-                {activeProject
-                  ? `Press Enter to add task to ${activeProject.name}`
-                  : 'Select an active project first'}
+                {resolvedTargetProject
+                  ? captureEval.parsed.pinAsNext
+                    ? `Press Enter to pin as Next Action in ${resolvedTargetProject.name}`
+                    : `Press Enter to add task to ${resolvedTargetProject.name}`
+                  : 'Select an active project or type @project'}
               </span>
               <span className="shrink-0 pl-2">
-                {captureTitle.length}/{HUD_LIMITS.TASK_TITLE_MAX}
+                {captureEval.effectiveTitle.length}/{HUD_LIMITS.TASK_TITLE_MAX}
               </span>
             </div>
           )}
@@ -391,11 +488,18 @@ export function QuickSwitcherModal({
           <div className="mx-[8px] mb-[9px] mt-[2px] flex items-center gap-2 rounded-[7px] border border-[rgba(255,255,255,0.07)] bg-[rgba(255,255,255,0.03)] px-[10px] py-[7px] text-[11px] text-[var(--text-secondary)]">
             <span className="shrink-0 font-bold text-[var(--amber)]">+</span>
             <span className="min-w-0 truncate">
-              Type{' '}
               <kbd className="rounded-[3px] border border-[rgba(255,255,255,0.11)] bg-[rgba(255,255,255,0.06)] px-[4px] py-[0.5px] font-mono text-[9.5px] text-[#94a3b8]">
                 + task
               </kbd>{' '}
-              to quick capture into active project.
+              ·{' '}
+              <kbd className="rounded-[3px] border border-[rgba(255,255,255,0.11)] bg-[rgba(255,255,255,0.06)] px-[4px] py-[0.5px] font-mono text-[9.5px] text-[#94a3b8]">
+                + !task
+              </kbd>{' '}
+              pin ·{' '}
+              <kbd className="rounded-[3px] border border-[rgba(255,255,255,0.11)] bg-[rgba(255,255,255,0.06)] px-[4px] py-[0.5px] font-mono text-[9.5px] text-[#94a3b8]">
+                + @proj task
+              </kbd>{' '}
+              route
             </span>
           </div>
         </>
@@ -415,7 +519,13 @@ export function QuickSwitcherModal({
           <kbd className="rounded-[3px] border border-[rgba(255,255,255,0.11)] bg-[rgba(255,255,255,0.06)] px-[4px] py-[0.5px] text-[9.5px] text-[#94a3b8]">
             ↵
           </kbd>
-          <span>{isCaptureMode ? 'Add task' : 'Select'}</span>
+          <span>
+            {isCaptureMode
+              ? captureEval.parsed.pinAsNext
+                ? 'Pin as Next'
+                : 'Add task'
+              : 'Select'}
+          </span>
         </span>
         <span className="flex items-center gap-1">
           <kbd className="rounded-[3px] border border-[rgba(255,255,255,0.11)] bg-[rgba(255,255,255,0.06)] px-[4px] py-[0.5px] text-[9.5px] text-[#94a3b8]">
